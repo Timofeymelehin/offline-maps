@@ -1,0 +1,188 @@
+package com.offlinemaps.data
+
+import com.offlinemaps.core.model.GeoPoint
+import com.offlinemaps.core.model.LocationFix
+import com.offlinemaps.core.model.RoutingProfile
+import com.offlinemaps.data.db.OfflineRegionDao
+import com.offlinemaps.data.db.OfflineRegionEntity
+import com.offlinemaps.data.db.TrackDao
+import com.offlinemaps.data.db.TrackEntity
+import com.offlinemaps.data.db.TrackPointEntity
+import com.offlinemaps.data.db.WaypointDao
+import com.offlinemaps.data.db.WaypointEntity
+import com.offlinemaps.data.repository.LocalOfflineRouter
+import com.offlinemaps.data.repository.TrackRecorderImpl
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Verifies offline-core repositories operate with zero network access:
+ * - TrackRecorderImpl ignores stale cached fixes, suppresses stationary drift, tracks distance/elevation,
+ *   and round-trips GPX 1.1 through Room DAOs.
+ * - LocalOfflineRouter computes a valid direct-bearing route when no routing graph is installed.
+ */
+class OfflineZeroNetworkTest {
+
+    @Test
+    fun trackRecorderWorksFullyOfflineWithStaleAndDriftFiltering() = runTest {
+        val trackDao = FakeTrackDao()
+        val waypointDao = FakeWaypointDao()
+        val recorder = TrackRecorderImpl(trackDao, waypointDao)
+
+        val trackId = recorder.startRecording("Автономный поход").getOrThrow()
+
+        // 1. Stale cached fix MUST be ignored.
+        recorder.ingestLocationFix(
+            LocationFix(
+                point = GeoPoint(56.3269, 44.0059, 100.0),
+                accuracyMeters = 10f,
+                timestampMs = 1_000L,
+                isStale = true
+            )
+        )
+        assertEquals(0, trackDao.getPointsForTrack(trackId).size)
+
+        // 2. First valid GNSS fix.
+        recorder.ingestLocationFix(
+            LocationFix(
+                point = GeoPoint(56.32690, 44.00590, 100.0),
+                accuracyMeters = 8f,
+                timestampMs = 2_000L
+            )
+        )
+        // 3. Stationary drift (< 3 m with poor accuracy) MUST be filtered out.
+        recorder.ingestLocationFix(
+            LocationFix(
+                point = GeoPoint(56.32691, 44.00591, 100.5),
+                accuracyMeters = 12f,
+                timestampMs = 4_000L
+            )
+        )
+        // 4. Genuine movement (~155 m north, +15 m climb).
+        recorder.ingestLocationFix(
+            LocationFix(
+                point = GeoPoint(56.32830, 44.00590, 115.0),
+                accuracyMeters = 5f,
+                timestampMs = 60_000L
+            )
+        )
+
+        recorder.addWaypoint("Родник", "Проверен офлайн", GeoPoint(56.3276, 44.0059, 108.0))
+        val stopped = recorder.stopRecording().getOrThrow()
+
+        assertEquals(2, stopped.pointCount)
+        assertTrue("Expected distance > 140 m, got ${stopped.distanceMeters}", stopped.distanceMeters > 140.0)
+        assertEquals(15.0, stopped.elevationGainMeters, 0.01)
+        assertEquals(1, stopped.waypoints.size)
+        assertFalse(stopped.isActive)
+
+        // Export GPX and re-import completely offline.
+        val gpx = recorder.exportTrackToGpx(trackId).getOrThrow()
+        assertTrue(gpx.contains("<gpx version=\"1.1\""))
+        assertTrue(gpx.contains("Родник"))
+
+        val imported = recorder.importTrackFromGpx(gpx).getOrThrow()
+        assertEquals(stopped.name, imported.name)
+        assertEquals(2, imported.points.size)
+        assertEquals(1, imported.waypoints.size)
+    }
+
+    @Test
+    fun localOfflineRouterFallsBackCleanlyWithoutNetworkOrGraph() = runTest {
+        val router = LocalOfflineRouter(FakeEmptyRegionDao())
+        val origin = GeoPoint(56.3269, 44.0059)
+        val dest = GeoPoint(56.3369, 44.0059)
+
+        val route = router.calculateRoute(origin, dest, RoutingProfile.FOOT).getOrThrow()
+        assertTrue(route.isFallbackStraightLine)
+        assertTrue("Expected ~1112 m, got ${route.totalDistanceMeters}", route.totalDistanceMeters in 1100.0..1130.0)
+        assertEquals(2, route.geometry.size)
+        assertFalse(router.isRoutingGraphAvailable("rf_nizhny_novgorod"))
+    }
+
+    private class FakeTrackDao : TrackDao {
+        private var nextTrackId = 1L
+        private var nextPointId = 1L
+        private val tracks = MutableStateFlow<List<TrackEntity>>(emptyList())
+        private val points = MutableStateFlow<List<TrackPointEntity>>(emptyList())
+
+        override suspend fun insertTrack(track: TrackEntity): Long {
+            val id = nextTrackId++
+            tracks.value = tracks.value + track.copy(id = id)
+            return id
+        }
+
+        override suspend fun updateTrack(track: TrackEntity) {
+            tracks.value = tracks.value.map { if (it.id == track.id) track else it }
+        }
+
+        override fun observeTracks(): Flow<List<TrackEntity>> = tracks
+
+        override suspend fun getTrackById(trackId: Long): TrackEntity? =
+            tracks.value.firstOrNull { it.id == trackId }
+
+        override suspend fun getActiveTrack(): TrackEntity? =
+            tracks.value.firstOrNull { it.isActive }
+
+        override suspend fun deleteTrack(trackId: Long) {
+            tracks.value = tracks.value.filterNot { it.id == trackId }
+            points.value = points.value.filterNot { it.trackId == trackId }
+        }
+
+        override suspend fun insertTrackPoint(point: TrackPointEntity): Long {
+            val id = nextPointId++
+            points.value = points.value + point.copy(id = id)
+            return id
+        }
+
+        override suspend fun insertTrackPoints(points: List<TrackPointEntity>) {
+            points.forEach { insertTrackPoint(it) }
+        }
+
+        override suspend fun getPointsForTrack(trackId: Long): List<TrackPointEntity> =
+            points.value.filter { it.trackId == trackId }.sortedBy { it.timestampMs }
+
+        override fun observePointsForTrack(trackId: Long): Flow<List<TrackPointEntity>> =
+            points.map { list -> list.filter { it.trackId == trackId }.sortedBy { it.timestampMs } }
+    }
+
+    private class FakeWaypointDao : WaypointDao {
+        private var nextId = 1L
+        private val items = MutableStateFlow<List<WaypointEntity>>(emptyList())
+
+        override suspend fun insertWaypoint(waypoint: WaypointEntity): Long {
+            val id = nextId++
+            items.value = items.value + waypoint.copy(id = id)
+            return id
+        }
+
+        override suspend fun insertWaypoints(waypoints: List<WaypointEntity>) {
+            waypoints.forEach { insertWaypoint(it) }
+        }
+
+        override fun observeWaypoints(): Flow<List<WaypointEntity>> = items
+
+        override suspend fun getWaypointsForTrack(trackId: Long): List<WaypointEntity> =
+            items.value.filter { it.trackId == trackId }
+
+        override suspend fun deleteWaypoint(waypointId: Long) {
+            items.value = items.value.filterNot { it.id == waypointId }
+        }
+    }
+
+    private class FakeEmptyRegionDao : OfflineRegionDao {
+        private val empty = MutableStateFlow<List<OfflineRegionEntity>>(emptyList())
+        override fun observeRegions(): Flow<List<OfflineRegionEntity>> = empty
+        override suspend fun getRegionById(regionId: String): OfflineRegionEntity? = null
+        override suspend fun getInstalledRegions(): List<OfflineRegionEntity> = emptyList()
+        override suspend fun upsertRegion(region: OfflineRegionEntity) = Unit
+        override suspend fun updateProgress(regionId: String, status: String, downloadedBytes: Long, updatedAtMs: Long) = Unit
+        override suspend fun deleteRegion(regionId: String) = Unit
+    }
+}

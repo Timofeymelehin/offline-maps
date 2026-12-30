@@ -29,6 +29,29 @@ data class LocationFix(
 )
 
 /**
+ * Visible/used satellite counts broken down by GNSS constellation (works 100% offline).
+ */
+@Serializable
+data class ConstellationCounts(
+    val gps: Int = 0,
+    val glonass: Int = 0,
+    val galileo: Int = 0,
+    val beidou: Int = 0,
+    val other: Int = 0
+) {
+    val total: Int
+        get() = gps + glonass + galileo + beidou + other
+
+    fun formatShortRu(): String = buildList {
+        if (gps > 0) add("GPS $gps")
+        if (glonass > 0) add("ГЛОНАСС $glonass")
+        if (galileo > 0) add("Gal $galileo")
+        if (beidou > 0) add("BDS $beidou")
+        if (other > 0) add("Др. $other")
+    }.joinToString(" • ")
+}
+
+/**
  * GNSS hardware state machine used to surface cold-start and signal-loss states.
  */
 @Serializable
@@ -39,20 +62,23 @@ sealed interface GnssStatusInfo {
     @Serializable
     data class ColdStart(
         val elapsedMs: Long,
-        val satellitesVisible: Int = 0
+        val satellitesVisible: Int = 0,
+        val constellations: ConstellationCounts = ConstellationCounts()
     ) : GnssStatusInfo
 
     @Serializable
     data class Acquiring(
         val satellitesVisible: Int,
-        val satellitesUsed: Int
+        val satellitesUsed: Int,
+        val constellations: ConstellationCounts = ConstellationCounts()
     ) : GnssStatusInfo
 
     @Serializable
     data class Locked(
         val satellitesVisible: Int,
         val satellitesUsed: Int,
-        val accuracyMeters: Float
+        val accuracyMeters: Float,
+        val constellations: ConstellationCounts = ConstellationCounts()
     ) : GnssStatusInfo
 
     @Serializable

@@ -1,0 +1,145 @@
+package com.offlinemaps.core
+
+import com.offlinemaps.core.filter.KalmanLocationFilter
+import com.offlinemaps.core.geo.DouglasPeucker
+import com.offlinemaps.core.geo.GeoMath
+import com.offlinemaps.core.geo.TrackDeltaEncoder
+import com.offlinemaps.core.gpx.GpxCodec
+import com.offlinemaps.core.model.ConstellationCounts
+import com.offlinemaps.core.model.GeoPoint
+import com.offlinemaps.core.model.LocationFix
+import com.offlinemaps.core.model.Track
+import com.offlinemaps.core.model.TrackPoint
+import com.offlinemaps.core.model.Waypoint
+import com.offlinemaps.core.sync.SyncCodec
+import com.offlinemaps.core.sync.SyncPaths
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * End-to-end pure-Kotlin simulation of full airplane-mode navigation:
+ * Multi-constellation GNSS (GPS + GLONASS + Galileo + BeiDou) -> Kalman filter ->
+ * Tunnel loss & reset -> Track simplification -> BT delta chunking -> GPX 1.1 round-trip.
+ */
+class OfflineNavigationAndGnssTest {
+
+    @Test
+    fun constellationCountsFormatsGlonassOnlyAndMultiGnss() {
+        val empty = ConstellationCounts()
+        assertEquals(0, empty.total)
+        assertEquals("", empty.formatShortRu())
+
+        val glonassOnly = ConstellationCounts(glonass = 7)
+        assertEquals(7, glonassOnly.total)
+        assertEquals("ГЛОНАСС 7", glonassOnly.formatShortRu())
+
+        val mixed = ConstellationCounts(gps = 5, glonass = 4, galileo = 2, beidou = 3)
+        assertEquals(14, mixed.total)
+        assertEquals("GPS 5 • ГЛОНАСС 4 • Gal 2 • BDS 3", mixed.formatShortRu())
+    }
+
+    @Test
+    fun fullOfflinePipelineFromGlonassFixesToBluetoothChunksAndGpx() {
+        val filter = KalmanLocationFilter(maxAccuracyMeters = 250f)
+        val rawFixes = (0 until 150).map { i ->
+            val lat = 56.3269 + i * 0.00025 + if (i % 7 == 0) 0.00008 else 0.0
+            val lon = 44.0059 + i * 0.00018
+            LocationFix(
+                point = GeoPoint(lat, lon, 120.0 + i * 0.5),
+                accuracyMeters = if (i % 10 == 0) 140f else 8f,
+                timestampMs = 1_700_000_000_000L + i * 2_000L,
+                provider = "gps",
+                satellitesUsed = 9
+            )
+        }
+
+        val trackPoints = rawFixes.mapNotNull { raw ->
+            filter.process(raw)?.let { filtered ->
+                TrackPoint(
+                    point = filtered.point,
+                    accuracyMeters = filtered.accuracyMeters,
+                    timestampMs = filtered.timestampMs
+                )
+            }
+        }
+        assertTrue("Expected >= 100 valid smoothed fixes, got ${trackPoints.size}", trackPoints.size >= 100)
+
+        // Simplify & delta-encode for offline Bluetooth sync to Wear OS watch.
+        val simplified = DouglasPeucker.simplify(trackPoints, toleranceMeters = 4.0)
+        assertTrue(simplified.size <= trackPoints.size)
+
+        val deltaStream = TrackDeltaEncoder.encode(simplified)
+        val chunks = SyncCodec.chunkTrackDeltas(
+            sequenceStart = 1L,
+            timestampMs = 1_700_000_300_000L,
+            trackId = 7L,
+            trackName = "Нижний Новгород • ГЛОНАСС",
+            baseLatE6 = deltaStream.baseLatE6,
+            baseLonE6 = deltaStream.baseLonE6,
+            baseTimestampSec = deltaStream.baseTimestampSec,
+            deltas = deltaStream.deltas
+        )
+        assertTrue(chunks.isNotEmpty())
+        for (chunk in chunks) {
+            val encodedBytes = SyncCodec.encode(chunk)
+            assertTrue(
+                "Bluetooth chunk exceeds safe 80 KB ceiling: ${encodedBytes.size}",
+                encodedBytes.size <= SyncPaths.MAX_MESSAGE_BYTES
+            )
+        }
+
+        // GPX 1.1 round-trip strictly offline.
+        val track = Track(
+            id = 7L,
+            name = "Офлайн-маршрут ГЛОНАСС",
+            startedAtMs = trackPoints.first().timestampMs,
+            endedAtMs = trackPoints.last().timestampMs,
+            points = trackPoints,
+            waypoints = listOf(
+                Waypoint(
+                    name = "Привал",
+                    point = trackPoints[trackPoints.size / 2].point,
+                    createdAtMs = trackPoints[trackPoints.size / 2].timestampMs
+                )
+            )
+        )
+        val xml = GpxCodec.encode(track)
+        val decoded = GpxCodec.decode(xml).getOrThrow()
+        assertEquals(track.name, decoded.name)
+        assertEquals(trackPoints.size, decoded.points.size)
+        assertEquals(1, decoded.waypoints.size)
+        assertTrue(decoded.distanceMeters > 1_000.0)
+    }
+
+    @Test
+    fun tunnelLossResetPreventsTeleportSpikeOnReacquisition() {
+        val filter = KalmanLocationFilter(maxAccuracyMeters = 250f)
+        assertNotNull(
+            filter.process(
+                LocationFix(GeoPoint(56.3200, 44.0000), accuracyMeters = 6f, timestampMs = 1_000L)
+            )
+        )
+        // Enter tunnel -> watchdog resets Kalman filter
+        filter.reset()
+
+        // Exit tunnel 1 km away 5 seconds later -> must lock immediately without lagging behind
+        val exited = filter.process(
+            LocationFix(GeoPoint(56.3290, 44.0000), accuracyMeters = 7f, timestampMs = 6_000L)
+        )
+        assertNotNull(exited)
+        assertEquals(56.3290, exited!!.point.latitude, 0.0001)
+    }
+
+    @Test
+    fun wearRelativeBearingWrapsCleanlyAcrossNorth() {
+        // Target due north (0 deg), watch facing 350 deg -> arrow should turn +10 deg right.
+        val right = GeoMath.relativeBearingDegrees(targetBearing = 0f, deviceHeading = 350f)
+        assertEquals(10f, right, 0.01f)
+
+        // Target at 350 deg, watch facing 10 deg -> arrow should turn -20 deg left.
+        val left = GeoMath.relativeBearingDegrees(targetBearing = 350f, deviceHeading = 10f)
+        assertEquals(-20f, left, 0.01f)
+    }
+}

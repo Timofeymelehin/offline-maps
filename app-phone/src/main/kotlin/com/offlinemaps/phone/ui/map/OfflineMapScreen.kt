@@ -727,6 +727,19 @@ private fun GnssStatusBanner(
                         text = if (isStale) "$label • устар." else label,
                         style = MaterialTheme.typography.labelLarge
                     )
+                    val constText = when (status) {
+                        is GnssStatusInfo.ColdStart -> status.constellations.formatShortRu()
+                        is GnssStatusInfo.Acquiring -> status.constellations.formatShortRu()
+                        is GnssStatusInfo.Locked -> status.constellations.formatShortRu()
+                        else -> ""
+                    }
+                    if (constText.isNotEmpty()) {
+                        Text(
+                            text = constText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     Text(
                         text = regionName,
                         style = MaterialTheme.typography.labelSmall,

@@ -44,4 +44,7 @@ dependencies {
 
     // Wearable Data Layer (local Bluetooth phone <-> watch transport; no internet required)
     implementation(libs.play.services.wearable)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

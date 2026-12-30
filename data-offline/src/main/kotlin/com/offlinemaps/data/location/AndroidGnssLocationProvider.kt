@@ -15,6 +15,7 @@ import android.os.SystemClock
 import com.offlinemaps.core.contract.LocationProvider
 import com.offlinemaps.core.filter.KalmanLocationFilter
 import com.offlinemaps.core.filter.LocationFilter
+import com.offlinemaps.core.model.ConstellationCounts
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.GnssStatusInfo
 import com.offlinemaps.core.model.LocationFix
@@ -72,6 +73,8 @@ class AndroidGnssLocationProvider @Inject constructor(
     private var satellitesVisible: Int = 0
     @Volatile
     private var satellitesUsed: Int = 0
+    @Volatile
+    private var lastConstellations: ConstellationCounts = ConstellationCounts()
     @Volatile
     private var startedAtMs: Long = 0L
 
@@ -148,19 +151,33 @@ class AndroidGnssLocationProvider @Inject constructor(
             override fun onSatelliteStatusChanged(status: GnssStatus) {
                 var visible = 0
                 var used = 0
+                var gps = 0
+                var glonass = 0
+                var galileo = 0
+                var beidou = 0
+                var other = 0
                 for (i in 0 until status.satelliteCount) {
                     visible++
                     if (status.usedInFix(i)) used++
+                    when (status.getConstellationType(i)) {
+                        GnssStatus.CONSTELLATION_GPS -> gps++
+                        GnssStatus.CONSTELLATION_GLONASS -> glonass++
+                        GnssStatus.CONSTELLATION_GALILEO -> galileo++
+                        GnssStatus.CONSTELLATION_BEIDOU -> beidou++
+                        else -> other++
+                    }
                 }
                 satellitesVisible = visible
                 satellitesUsed = used
+                val counts = ConstellationCounts(gps, glonass, galileo, beidou, other)
+                lastConstellations = counts
 
                 if (lastGnssFixTimestampMs == null) {
                     val elapsed = SystemClock.elapsedRealtime() - startedAtMs
                     _gnssStatus.value = if (used > 0 || visible >= 4) {
-                        GnssStatusInfo.Acquiring(visible, used)
+                        GnssStatusInfo.Acquiring(visible, used, counts)
                     } else {
-                        GnssStatusInfo.ColdStart(elapsed, visible)
+                        GnssStatusInfo.ColdStart(elapsed, visible, counts)
                     }
                 }
             }
@@ -187,7 +204,8 @@ class AndroidGnssLocationProvider @Inject constructor(
             _gnssStatus.value = GnssStatusInfo.Locked(
                 satellitesVisible = satellitesVisible,
                 satellitesUsed = if (isPrimaryGnss) satellitesUsed else 0,
-                accuracyMeters = filtered.accuracyMeters
+                accuracyMeters = filtered.accuracyMeters,
+                constellations = lastConstellations
             )
 
             scope.launch {
@@ -241,9 +259,9 @@ class AndroidGnssLocationProvider @Inject constructor(
                         )
                     } else {
                         _gnssStatus.value = if (satellitesVisible >= 4) {
-                            GnssStatusInfo.Acquiring(satellitesVisible, satellitesUsed)
+                            GnssStatusInfo.Acquiring(satellitesVisible, satellitesUsed, lastConstellations)
                         } else {
-                            GnssStatusInfo.ColdStart(elapsed, satellitesVisible)
+                            GnssStatusInfo.ColdStart(elapsed, satellitesVisible, lastConstellations)
                         }
                     }
                 } else if (now - lastFix > SIGNAL_LOST_TIMEOUT_MS) {

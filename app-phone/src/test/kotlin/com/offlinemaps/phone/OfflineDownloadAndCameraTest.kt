@@ -111,4 +111,15 @@ class OfflineDownloadAndCameraTest {
         assertFalse(RegionActionResolver.canStartDownload(RegionStatus.AVAILABLE, hasActiveProgress = true))
         assertFalse(RegionActionResolver.canStartDownload(RegionStatus.INSTALLED, hasActiveProgress = false))
     }
+
+    @Test
+    fun offlineModeTrafficNeverAttemptsNetworkTileFetch() {
+        val offlineConfig = TrafficConfig(
+            isEnabled = true,
+            providerMode = TrafficProviderMode.LOCAL_ONLY,
+            tomTomApiKey = "should_be_ignored",
+            customTileUrl = "https://example.com/{z}/{x}/{y}.png"
+        )
+        assertNull(offlineConfig.resolveTileUrlTemplate())
+    }
 }
