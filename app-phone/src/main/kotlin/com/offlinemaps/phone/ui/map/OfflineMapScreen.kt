@@ -32,11 +32,17 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Construction
 import androidx.compose.material.icons.filled.Directions
+import androidx.compose.material.icons.filled.DirectionsBike
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.DirectionsWalk
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsNotFixed
 import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
@@ -99,8 +105,10 @@ import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.GnssStatusInfo
 import com.offlinemaps.core.model.OfflineRegion
 import com.offlinemaps.core.model.OfflineRoute
+import com.offlinemaps.core.model.RoutingProfile
 import com.offlinemaps.core.model.TileFormat
 import com.offlinemaps.core.sync.SyncConnectionState
+import com.offlinemaps.phone.map.HeadingConeBuilder
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
 import com.offlinemaps.phone.places.MapPlace
 import com.offlinemaps.phone.places.PlaceExtractor
@@ -114,6 +122,7 @@ import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.FillLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
@@ -125,20 +134,27 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
+import org.maplibre.geojson.Polygon
 import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val SOURCE_TRAFFIC = "source_traffic_flow"
 private const val LAYER_TRAFFIC = "layer_traffic_flow"
+private const val LAYER_TRAFFIC_ROAD_HIGHLIGHT = "layer_traffic_road_highlight"
+private const val LAYER_POI_INTERACTIVE = "layer_poi_interactive"
 private const val SOURCE_TRAFFIC_INCIDENTS = "source_traffic_incidents"
 private const val LAYER_TRAFFIC_INCIDENTS = "layer_traffic_incidents"
 private const val SOURCE_TRACK = "source_active_track"
 private const val LAYER_TRACK = "layer_active_track"
 private const val SOURCE_ROUTE_PREVIEW = "source_route_preview"
+private const val LAYER_ROUTE_CASING = "layer_route_casing"
 private const val LAYER_ROUTE_PREVIEW = "layer_route_preview"
+private const val LAYER_ROUTE_FALLBACK = "layer_route_fallback"
 private const val SOURCE_SELECTED_PLACE = "source_selected_place"
 private const val LAYER_SELECTED_PLACE_HALO = "layer_selected_place_halo"
 private const val LAYER_SELECTED_PLACE = "layer_selected_place"
+private const val SOURCE_USER_HEADING = "source_user_heading"
+private const val LAYER_USER_HEADING = "layer_user_heading"
 private const val SOURCE_USER = "source_user_location"
 private const val LAYER_USER_HALO = "layer_user_location_halo"
 private const val LAYER_USER = "layer_user_location"
@@ -237,21 +253,38 @@ fun OfflineMapScreen(
                     map.setStyle(buildStyleBuilder(latestState.activeRegion)) { style ->
                         ensureOverlayLayers(style)
                         lastTrafficKey = syncTrafficRasterLayer(style, latestState)
-                        updateGeoJsonSources(style, latestState)
+                        updateGeoJsonSources(style, latestState, currentZoom)
                     }
                     map.addOnCameraMoveListener {
                         currentZoom = map.cameraPosition.zoom
                     }
                     map.addOnMapClickListener { latLng ->
                         val screenPt = map.projection.toScreenLocation(latLng)
-                        val pad = 28f * context.resources.displayMetrics.density
+                        val pad = 32f * context.resources.displayMetrics.density
                         val hitBox = RectF(
                             screenPt.x - pad,
                             screenPt.y - pad,
                             screenPt.x + pad,
                             screenPt.y + pad
                         )
-                        val features = runCatching { map.queryRenderedFeatures(hitBox) }.getOrDefault(emptyList())
+                        // Query explicit POI / saved marker layers first so shops & restaurants respond immediately.
+                        val priorityFeatures = runCatching {
+                            map.queryRenderedFeatures(
+                                hitBox,
+                                LAYER_WAYPOINTS,
+                                LAYER_TRAFFIC_INCIDENTS,
+                                LAYER_POI_INTERACTIVE,
+                                "poi_r1",
+                                "poi_r7",
+                                "poi_r20",
+                                "poi_transit"
+                            )
+                        }.getOrDefault(emptyList())
+                        val features = if (priorityFeatures.isNotEmpty()) {
+                            priorityFeatures
+                        } else {
+                            runCatching { map.queryRenderedFeatures(hitBox) }.getOrDefault(emptyList())
+                        }
                         val tapped = PlaceExtractor.fromFeatures(
                             features = features,
                             fallbackPoint = GeoPoint(latLng.latitude, latLng.longitude)
@@ -271,7 +304,7 @@ fun OfflineMapScreen(
                     lastTrafficKey = syncTrafficRasterLayer(style, latestState)
                 }
 
-                updateGeoJsonSources(style, latestState)
+                updateGeoJsonSources(style, latestState, currentZoom)
             }
         )
 
@@ -463,8 +496,26 @@ fun OfflineMapScreen(
                     place = place,
                     currentLocation = state.currentLocation?.point,
                     route = state.previewRoute,
+                    routingProfile = state.selectedRoutingProfile,
+                    isNavigating = state.isNavigatingRoute,
                     onSave = viewModel::saveSelectedPlace,
                     onRoute = { viewModel.buildOfflineRouteTo(place) },
+                    onChangeProfile = viewModel::changeRoutingProfile,
+                    onStartNav = {
+                        viewModel.startRouteNavigation()
+                        val map = mapInstance
+                        val loc = state.currentLocation
+                        if (map != null && loc != null) {
+                            map.animateCamera(
+                                CameraUpdateFactory.newLatLngZoom(
+                                    LatLng(loc.point.latitude, loc.point.longitude),
+                                    16.5
+                                ),
+                                550
+                            )
+                        }
+                    },
+                    onStopNav = viewModel::stopRouteNavigation,
                     onDismiss = viewModel::clearSelectedPlace
                 )
             }
@@ -548,9 +599,15 @@ fun OfflineMapScreen(
     }
 
     if (showPlacesSheet) {
+        val visibleBounds = mapInstance?.projection?.visibleRegion?.latLngBounds?.let { b ->
+            BoundingBox(b.latitudeSouth, b.longitudeWest, b.latitudeNorth, b.longitudeEast)
+        }
         PlacesBrowserSheet(
             places = state.visibleMapPlaces,
+            onlineResults = state.onlineSearchResults,
+            isSearchingOnline = state.isSearchingOnline,
             referencePoint = state.currentLocation?.point ?: mapCenterPoint(mapInstance) ?: GeoPoint(56.3269, 44.0059),
+            onSearchOnline = { query -> viewModel.searchPlacesOnline(query, visibleBounds) },
             onDismiss = { showPlacesSheet = false },
             onSelectPlace = { place ->
                 showPlacesSheet = false
@@ -572,10 +629,16 @@ private fun SelectedPlaceCard(
     place: MapPlace,
     currentLocation: GeoPoint?,
     route: OfflineRoute?,
+    routingProfile: RoutingProfile,
+    isNavigating: Boolean,
     onSave: () -> Unit,
     onRoute: () -> Unit,
+    onChangeProfile: (RoutingProfile) -> Unit,
+    onStartNav: () -> Unit,
+    onStopNav: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    var showSteps by remember(route) { mutableStateOf(false) }
     val distText = currentLocation?.let { formatDistance(GeoMath.distanceMeters(it, place.point)) }
     val bearingText = currentLocation?.let { "${GeoMath.bearingDegrees(it, place.point).roundToInt()}°" }
 
@@ -598,35 +661,105 @@ private fun SelectedPlaceCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Text(
-                        text = String.format(Locale.US, "%.5f, %.5f", place.point.latitude, place.point.longitude),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    place.subtitle?.let { sub ->
+                        Text(
+                            text = sub,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2
+                        )
+                    }
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Default.Close, contentDescription = "Закрыть")
                 }
             }
+
             if (route != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = routingProfile == RoutingProfile.CAR,
+                        onClick = { onChangeProfile(RoutingProfile.CAR) },
+                        label = { Text("Авто", style = MaterialTheme.typography.labelSmall) },
+                        leadingIcon = { Icon(Icons.Default.DirectionsCar, null, Modifier.size(16.dp)) }
+                    )
+                    FilterChip(
+                        selected = routingProfile == RoutingProfile.BIKE,
+                        onClick = { onChangeProfile(RoutingProfile.BIKE) },
+                        label = { Text("Вело", style = MaterialTheme.typography.labelSmall) },
+                        leadingIcon = { Icon(Icons.Default.DirectionsBike, null, Modifier.size(16.dp)) }
+                    )
+                    FilterChip(
+                        selected = routingProfile == RoutingProfile.FOOT,
+                        onClick = { onChangeProfile(RoutingProfile.FOOT) },
+                        label = { Text("Пешком", style = MaterialTheme.typography.labelSmall) },
+                        leadingIcon = { Icon(Icons.Default.DirectionsWalk, null, Modifier.size(16.dp)) }
+                    )
+                }
+
                 val mins = (route.estimatedDurationSeconds / 60L).coerceAtLeast(1L)
-                Text(
-                    text = "Маршрут: ${formatDistance(route.totalDistanceMeters)} • ~$mins мин пешком",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                val sourceTag = if (route.isFallbackStraightLine) "офлайн по прямой" else "по дорогам"
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { if (route.steps.isNotEmpty()) showSteps = !showSteps },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${formatDistance(route.totalDistanceMeters)} • ~$mins мин ($sourceTag)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (route.steps.isNotEmpty()) {
+                        Icon(
+                            imageVector = if (showSteps) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = "Шаги маршрута"
+                        )
+                    }
+                }
+
+                if (showSteps) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(120.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(route.steps) { step ->
+                            Text(
+                                text = "• ${step.instruction} (${formatDistance(step.distanceMeters)})",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilledTonalButton(onClick = onSave) {
                     Icon(
                         imageVector = if (place.isSavedWaypoint) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
-                        contentDescription = null
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
                     )
                     Text(if (place.isSavedWaypoint) " Сохранено" else " Сохранить")
                 }
-                OutlinedButton(onClick = onRoute) {
-                    Icon(Icons.Default.Directions, contentDescription = null)
-                    Text(" Маршрут")
+                if (route == null) {
+                    OutlinedButton(onClick = onRoute) {
+                        Icon(Icons.Default.Directions, null, Modifier.size(18.dp))
+                        Text(" Маршрут")
+                    }
+                } else if (!isNavigating) {
+                    FilledTonalButton(onClick = onStartNav) {
+                        Icon(Icons.Default.Navigation, null, Modifier.size(18.dp))
+                        Text(" Поехали")
+                    }
+                } else {
+                    OutlinedButton(onClick = onStopNav) {
+                        Icon(Icons.Default.Stop, null, Modifier.size(18.dp))
+                        Text(" Стоп")
+                    }
                 }
             }
         }
@@ -637,34 +770,56 @@ private fun SelectedPlaceCard(
 @Composable
 private fun PlacesBrowserSheet(
     places: List<MapPlace>,
+    onlineResults: List<MapPlace>,
+    isSearchingOnline: Boolean,
     referencePoint: GeoPoint,
+    onSearchOnline: (String) -> Unit,
     onDismiss: () -> Unit,
     onSelectPlace: (MapPlace) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
     var selectedGroup by remember { mutableStateOf(PlaceFilterGroup.ALL) }
 
-    val filtered = remember(places, query, selectedGroup, referencePoint) {
-        PlaceExtractor.filterAndSort(places, selectedGroup, query, referencePoint)
+    val combined = remember(places, onlineResults) {
+        val map = LinkedHashMap<String, MapPlace>()
+        (places + onlineResults).forEach { p ->
+            map.putIfAbsent("${p.name.lowercase()}|${p.categoryKey}", p)
+        }
+        map.values.toList()
+    }
+    val filtered = remember(combined, query, selectedGroup, referencePoint) {
+        PlaceExtractor.filterAndSort(combined, selectedGroup, query, referencePoint)
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.75f)
+                .fillMaxHeight(0.78f)
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("Места на карте (${filtered.size})", style = MaterialTheme.typography.titleLarge)
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                placeholder = { Text("Поиск места…") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
+            Text("Места и поиск (${filtered.size})", style = MaterialTheme.typography.titleLarge)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    placeholder = { Text("Магазин, кафе, адрес…") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                FilledTonalButton(
+                    onClick = { onSearchOnline(query) },
+                    enabled = query.trim().length >= 2 && !isSearchingOnline
+                ) {
+                    Text(if (isSearchingOnline) "…" else "Найти")
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -681,7 +836,7 @@ private fun PlacesBrowserSheet(
             }
             if (filtered.isEmpty()) {
                 Text(
-                    text = "На этом участке карты места не найдены. Приблизьте карту до города и нажмите «Места» снова.",
+                    text = "Приблизьте карту до улиц или введите запрос и нажмите «Найти» (онлайн-поиск OpenStreetMap).",
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(vertical = 12.dp)
                 )
@@ -704,9 +859,10 @@ private fun PlacesBrowserSheet(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(place.name, style = MaterialTheme.typography.titleSmall)
                                     Text(
-                                        text = place.categoryLabelRu,
+                                        text = place.subtitle ?: place.categoryLabelRu,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
                                     )
                                 }
                                 Text(
@@ -742,62 +898,73 @@ private fun TrafficControlBar(
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
         tonalElevation = 4.dp
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                FilterChip(
-                    selected = false,
-                    onClick = onReportJam,
-                    label = { Text("Пробка", style = MaterialTheme.typography.labelSmall) },
-                    leadingIcon = {
-                        Icon(
-                            Icons.Default.Traffic,
-                            contentDescription = null,
-                            tint = Color(0xFFE53935),
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                )
-                FilterChip(
-                    selected = false,
-                    onClick = onReportAccident,
-                    label = { Text("ДТП", style = MaterialTheme.typography.labelSmall) },
-                    leadingIcon = {
-                        Icon(
-                            Icons.Default.ReportProblem,
-                            contentDescription = null,
-                            tint = Color(0xFFFF3D00),
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                )
-                FilterChip(
-                    selected = false,
-                    onClick = onReportRoadwork,
-                    label = { Text("Ремонт", style = MaterialTheme.typography.labelSmall) },
-                    leadingIcon = {
-                        Icon(
-                            Icons.Default.Construction,
-                            contentDescription = null,
-                            tint = Color(0xFFFFB300),
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = false,
+                        onClick = onReportJam,
+                        label = { Text("Пробка", style = MaterialTheme.typography.labelSmall) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Traffic,
+                                contentDescription = null,
+                                tint = Color(0xFFE53935),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = onReportAccident,
+                        label = { Text("ДТП", style = MaterialTheme.typography.labelSmall) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.ReportProblem,
+                                contentDescription = null,
+                                tint = Color(0xFFFF3D00),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = onReportRoadwork,
+                        label = { Text("Ремонт", style = MaterialTheme.typography.labelSmall) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Construction,
+                                contentDescription = null,
+                                tint = Color(0xFFFFB300),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    )
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = "Настройки пробок",
+                        tint = if (isLiveEnabled) Color(0xFF66BB6A) else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
-            IconButton(onClick = onOpenSettings) {
-                Icon(
-                    imageVector = Icons.Default.Settings,
-                    contentDescription = "Настройки пробок",
-                    tint = if (isLiveEnabled) Color(0xFF66BB6A) else MaterialTheme.colorScheme.onSurfaceVariant
+            if (!isLiveEnabled) {
+                Text(
+                    text = "Показаны дороги офлайн и ваши отметки. Нажмите, чтобы подключить живые пробки (TomTom / XYZ).",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFFFB300),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenSettings() }
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
                 )
             }
         }
@@ -900,18 +1067,17 @@ private fun buildStyleBuilder(region: OfflineRegion?): Style.Builder = when {
         Style.Builder().fromUri(MapLibreAreaDownloader.DEFAULT_STYLE_URL)
 }
 
-private fun trafficLayerKey(state: MapUiState): String {
-    return if (state.trafficConfig.isEnabled && !state.trafficTileUrl.isNullOrBlank()) {
-        "${state.trafficTileUrl}#${state.trafficRefreshToken}"
-    } else {
-        "OFF"
-    }
+private fun trafficLayerKey(state: MapUiState): String = when {
+    !state.trafficConfig.isEnabled -> "OFF"
+    !state.trafficTileUrl.isNullOrBlank() -> "${state.trafficTileUrl}#${state.trafficRefreshToken}"
+    else -> "LOCAL_ROADS"
 }
 
 private fun syncTrafficRasterLayer(style: Style, state: MapUiState): String {
     val key = trafficLayerKey(state)
     runCatching { style.removeLayer(LAYER_TRAFFIC) }
     runCatching { style.removeSource(SOURCE_TRAFFIC) }
+    runCatching { style.removeLayer(LAYER_TRAFFIC_ROAD_HIGHLIGHT) }
 
     val baseUrl = state.trafficTileUrl
     if (state.trafficConfig.isEnabled && !baseUrl.isNullOrBlank()) {
@@ -920,13 +1086,39 @@ private fun syncTrafficRasterLayer(style: Style, state: MapUiState): String {
         val tileSet = TileSet("2.1.0", versionedUrl)
         val source = RasterSource(SOURCE_TRAFFIC, tileSet, 256)
         val layer = RasterLayer(LAYER_TRAFFIC, SOURCE_TRAFFIC).withProperties(
-            PropertyFactory.rasterOpacity(0.85f)
+            PropertyFactory.rasterOpacity(0.92f)
         )
         style.addSource(source)
-        if (style.getLayer(LAYER_TRACK) != null) {
-            style.addLayerBelow(layer, LAYER_TRACK)
+        when {
+            style.getLayer(LAYER_ROUTE_CASING) != null -> style.addLayerBelow(layer, LAYER_ROUTE_CASING)
+            style.getLayer(LAYER_TRACK) != null -> style.addLayerBelow(layer, LAYER_TRACK)
+            else -> style.addLayer(layer)
+        }
+    } else if (state.trafficConfig.isEnabled && style.getSource("openmaptiles") != null) {
+        // Offline visual cue on major roads when no live traffic API key is configured.
+        val roadLayer = LineLayer(LAYER_TRAFFIC_ROAD_HIGHLIGHT, "openmaptiles").apply {
+            setSourceLayer("transportation")
+            setFilter(
+                Expression.match(
+                    Expression.get("class"),
+                    Expression.literal(false),
+                    Expression.stop("motorway", Expression.literal(true)),
+                    Expression.stop("trunk", Expression.literal(true)),
+                    Expression.stop("primary", Expression.literal(true)),
+                    Expression.stop("secondary", Expression.literal(true))
+                )
+            )
+            setProperties(
+                PropertyFactory.lineColor(AndroidColor.parseColor("#66BB6A")),
+                PropertyFactory.lineWidth(3.5f),
+                PropertyFactory.lineOpacity(0.75f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND)
+            )
+        }
+        if (style.getLayer(LAYER_ROUTE_CASING) != null) {
+            style.addLayerBelow(roadLayer, LAYER_ROUTE_CASING)
         } else {
-            style.addLayer(layer)
+            style.addLayer(roadLayer)
         }
     }
     return key
@@ -1193,6 +1385,74 @@ private fun buildOfflineMbtilesStyleJson(localPath: String): String = """
 """.trimIndent()
 
 private fun ensureOverlayLayers(style: Style) {
+    // Make OpenFreeMap shops, cafes, restaurants & POIs appear much earlier (zoom 13–14 instead of 17).
+    if (style.getSource("openmaptiles") != null) {
+        style.getLayer("poi_r1")?.setMinZoom(13f)
+        style.getLayer("poi_r7")?.setMinZoom(13.5f)
+        style.getLayer("poi_r20")?.setMinZoom(14f)
+
+        if (style.getLayer(LAYER_POI_INTERACTIVE) == null) {
+            val poiDots = CircleLayer(LAYER_POI_INTERACTIVE, "openmaptiles").apply {
+                setSourceLayer("poi")
+                minZoom = 13.5f
+                setFilter(
+                    Expression.match(
+                        Expression.get("class"),
+                        Expression.literal(false),
+                        Expression.stop("cafe", Expression.literal(true)),
+                        Expression.stop("restaurant", Expression.literal(true)),
+                        Expression.stop("fast_food", Expression.literal(true)),
+                        Expression.stop("bar", Expression.literal(true)),
+                        Expression.stop("shop", Expression.literal(true)),
+                        Expression.stop("grocery", Expression.literal(true)),
+                        Expression.stop("supermarket", Expression.literal(true)),
+                        Expression.stop("pharmacy", Expression.literal(true)),
+                        Expression.stop("hospital", Expression.literal(true)),
+                        Expression.stop("clinic", Expression.literal(true)),
+                        Expression.stop("fuel", Expression.literal(true)),
+                        Expression.stop("bank", Expression.literal(true)),
+                        Expression.stop("attraction", Expression.literal(true)),
+                        Expression.stop("museum", Expression.literal(true)),
+                        Expression.stop("park", Expression.literal(true)),
+                        Expression.stop("hotel", Expression.literal(true))
+                    )
+                )
+                setProperties(
+                    PropertyFactory.circleColor(
+                        Expression.match(
+                            Expression.get("class"),
+                            Expression.color(AndroidColor.parseColor("#78909C")),
+                            Expression.stop("cafe", Expression.color(AndroidColor.parseColor("#FF7043"))),
+                            Expression.stop("restaurant", Expression.color(AndroidColor.parseColor("#FF7043"))),
+                            Expression.stop("fast_food", Expression.color(AndroidColor.parseColor("#FF7043"))),
+                            Expression.stop("bar", Expression.color(AndroidColor.parseColor("#FF7043"))),
+                            Expression.stop("shop", Expression.color(AndroidColor.parseColor("#8E24AA"))),
+                            Expression.stop("grocery", Expression.color(AndroidColor.parseColor("#8E24AA"))),
+                            Expression.stop("supermarket", Expression.color(AndroidColor.parseColor("#8E24AA"))),
+                            Expression.stop("pharmacy", Expression.color(AndroidColor.parseColor("#00897B"))),
+                            Expression.stop("hospital", Expression.color(AndroidColor.parseColor("#00897B"))),
+                            Expression.stop("clinic", Expression.color(AndroidColor.parseColor("#00897B"))),
+                            Expression.stop("fuel", Expression.color(AndroidColor.parseColor("#1E88E5"))),
+                            Expression.stop("bank", Expression.color(AndroidColor.parseColor("#5C6BC0"))),
+                            Expression.stop("park", Expression.color(AndroidColor.parseColor("#43A047"))),
+                            Expression.stop("attraction", Expression.color(AndroidColor.parseColor("#F4511E"))),
+                            Expression.stop("museum", Expression.color(AndroidColor.parseColor("#F4511E"))),
+                            Expression.stop("hotel", Expression.color(AndroidColor.parseColor("#3949AB")))
+                        )
+                    ),
+                    PropertyFactory.circleRadius(6f),
+                    PropertyFactory.circleStrokeWidth(1.8f),
+                    PropertyFactory.circleStrokeColor(AndroidColor.WHITE)
+                )
+            }
+            if (style.getLayer("poi_r1") != null) {
+                style.addLayerBelow(poiDots, "poi_r1")
+            } else {
+                style.addLayer(poiDots)
+            }
+        }
+    }
+
     if (style.getSource(SOURCE_TRACK) == null) {
         style.addSource(GeoJsonSource(SOURCE_TRACK))
         style.addLayer(
@@ -1237,9 +1497,25 @@ private fun ensureOverlayLayers(style: Style) {
     if (style.getSource(SOURCE_ROUTE_PREVIEW) == null) {
         style.addSource(GeoJsonSource(SOURCE_ROUTE_PREVIEW))
         style.addLayer(
+            LineLayer(LAYER_ROUTE_CASING, SOURCE_ROUTE_PREVIEW).withProperties(
+                PropertyFactory.lineColor(AndroidColor.parseColor("#0D47A1")),
+                PropertyFactory.lineWidth(9f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+        )
+        style.addLayer(
             LineLayer(LAYER_ROUTE_PREVIEW, SOURCE_ROUTE_PREVIEW).withProperties(
+                PropertyFactory.lineColor(AndroidColor.parseColor("#2979FF")),
+                PropertyFactory.lineWidth(5.5f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+        )
+        style.addLayer(
+            LineLayer(LAYER_ROUTE_FALLBACK, SOURCE_ROUTE_PREVIEW).withProperties(
                 PropertyFactory.lineColor(AndroidColor.parseColor("#00E676")),
-                PropertyFactory.lineWidth(5f),
+                PropertyFactory.lineWidth(4.5f),
                 PropertyFactory.lineDasharray(arrayOf(2.0f, 1.5f)),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND)
             )
@@ -1263,12 +1539,21 @@ private fun ensureOverlayLayers(style: Style) {
             )
         )
     }
+    if (style.getSource(SOURCE_USER_HEADING) == null) {
+        style.addSource(GeoJsonSource(SOURCE_USER_HEADING))
+        style.addLayer(
+            FillLayer(LAYER_USER_HEADING, SOURCE_USER_HEADING).withProperties(
+                PropertyFactory.fillColor(AndroidColor.parseColor("#29B6F6")),
+                PropertyFactory.fillOpacity(0.36f)
+            )
+        )
+    }
     if (style.getSource(SOURCE_USER) == null) {
         style.addSource(GeoJsonSource(SOURCE_USER))
         style.addLayer(
             CircleLayer(LAYER_USER_HALO, SOURCE_USER).withProperties(
                 PropertyFactory.circleColor(AndroidColor.parseColor("#29B6F6")),
-                PropertyFactory.circleOpacity(0.28f),
+                PropertyFactory.circleOpacity(0.24f),
                 PropertyFactory.circleRadius(22f)
             )
         )
@@ -1283,7 +1568,7 @@ private fun ensureOverlayLayers(style: Style) {
     }
 }
 
-private fun updateGeoJsonSources(style: Style, state: MapUiState) {
+private fun updateGeoJsonSources(style: Style, state: MapUiState, currentZoom: Double) {
     style.getSourceAs<GeoJsonSource>(SOURCE_TRACK)?.let { src ->
         if (state.activeTrackPoints.size >= 2) {
             val coords = state.activeTrackPoints.map { Point.fromLngLat(it.longitude, it.latitude) }
@@ -1313,8 +1598,9 @@ private fun updateGeoJsonSources(style: Style, state: MapUiState) {
             src.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
         }
     }
+    val route = state.previewRoute
     style.getSourceAs<GeoJsonSource>(SOURCE_ROUTE_PREVIEW)?.let { src ->
-        val geom = state.previewRoute?.geometry
+        val geom = route?.geometry
         if (geom != null && geom.size >= 2) {
             val coords = geom.map { Point.fromLngLat(it.longitude, it.latitude) }
             src.setGeoJson(Feature.fromGeometry(LineString.fromLngLats(coords)))
@@ -1322,6 +1608,16 @@ private fun updateGeoJsonSources(style: Style, state: MapUiState) {
             src.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
         }
     }
+    val isFallback = route?.isFallbackStraightLine == true
+    style.getLayer(LAYER_ROUTE_CASING)?.setProperties(
+        PropertyFactory.visibility(if (route != null && !isFallback) Property.VISIBLE else Property.NONE)
+    )
+    style.getLayer(LAYER_ROUTE_PREVIEW)?.setProperties(
+        PropertyFactory.visibility(if (route != null && !isFallback) Property.VISIBLE else Property.NONE)
+    )
+    style.getLayer(LAYER_ROUTE_FALLBACK)?.setProperties(
+        PropertyFactory.visibility(if (route != null && isFallback) Property.VISIBLE else Property.NONE)
+    )
     style.getSourceAs<GeoJsonSource>(SOURCE_SELECTED_PLACE)?.let { src ->
         val place = state.selectedPlace
         if (place != null) {
@@ -1330,8 +1626,21 @@ private fun updateGeoJsonSources(style: Style, state: MapUiState) {
             src.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
         }
     }
+    val fix = state.currentLocation
+    style.getSourceAs<GeoJsonSource>(SOURCE_USER_HEADING)?.let { src ->
+        if (fix != null) {
+            val radiusMeters = GeoMath.metersPerPixel(fix.point.latitude, currentZoom) * 65.0
+            val ring = HeadingConeBuilder.buildSectorPoints(
+                center = fix.point,
+                headingDegrees = state.headingDegrees,
+                radiusMeters = radiusMeters
+            ).map { Point.fromLngLat(it.longitude, it.latitude) }
+            src.setGeoJson(Feature.fromGeometry(Polygon.fromLngLats(listOf(ring))))
+        } else {
+            src.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+        }
+    }
     style.getSourceAs<GeoJsonSource>(SOURCE_USER)?.let { src ->
-        val fix = state.currentLocation
         if (fix != null) {
             src.setGeoJson(Feature.fromGeometry(Point.fromLngLat(fix.point.longitude, fix.point.latitude)))
         }

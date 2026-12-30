@@ -25,6 +25,7 @@ import com.offlinemaps.core.model.OfflineRegion
 import com.offlinemaps.core.model.OfflineRoute
 import com.offlinemaps.core.model.PowerProfile
 import com.offlinemaps.core.model.RegionStatus
+import com.offlinemaps.core.model.RoutingProfile
 import com.offlinemaps.core.model.Waypoint
 import com.offlinemaps.core.sync.SyncConnectionState
 import com.offlinemaps.core.sync.SyncPacket
@@ -32,6 +33,7 @@ import com.offlinemaps.data.location.LocationTrackingService
 import com.offlinemaps.phone.map.AreaDownloadEvent
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
 import com.offlinemaps.phone.places.MapPlace
+import com.offlinemaps.phone.places.NominatimPlaceSearcher
 import com.offlinemaps.phone.traffic.TrafficConfig
 import com.offlinemaps.phone.traffic.TrafficPreferences
 import com.offlinemaps.phone.traffic.TrafficProviderMode
@@ -66,7 +68,11 @@ data class MapUiState(
     val trafficRefreshToken: Int = 0,
     val selectedPlace: MapPlace? = null,
     val visibleMapPlaces: List<MapPlace> = emptyList(),
+    val onlineSearchResults: List<MapPlace> = emptyList(),
+    val isSearchingOnline: Boolean = false,
     val previewRoute: OfflineRoute? = null,
+    val selectedRoutingProfile: RoutingProfile = RoutingProfile.CAR,
+    val isNavigatingRoute: Boolean = false,
     val lastGpxMessage: String? = null,
     val followUser: Boolean = true,
     val recenterTrigger: Int = 0
@@ -79,6 +85,7 @@ class MapViewModel @Inject constructor(
     private val trackRecorder: TrackRecorder,
     private val mapRepository: OfflineMapRepository,
     private val offlineRouter: OfflineRouter,
+    private val placeSearcher: NominatimPlaceSearcher,
     private val areaDownloader: MapLibreAreaDownloader,
     private val trafficPreferences: TrafficPreferences,
     private val wearSync: WearSyncTransport
@@ -396,11 +403,35 @@ class MapViewModel @Inject constructor(
     }
 
     fun clearSelectedPlace() {
-        _uiState.update { it.copy(selectedPlace = null, previewRoute = null) }
+        _uiState.update {
+            it.copy(
+                selectedPlace = null,
+                previewRoute = null,
+                isNavigatingRoute = false
+            )
+        }
     }
 
     fun updateVisibleMapPlaces(places: List<MapPlace>) {
-        _uiState.update { it.copy(visibleMapPlaces = places) }
+        _uiState.update { it.copy(visibleMapPlaces = places, onlineSearchResults = emptyList()) }
+    }
+
+    fun searchPlacesOnline(query: String, bounds: BoundingBox?) {
+        if (query.trim().length < 2) {
+            _uiState.update { it.copy(onlineSearchResults = emptyList(), isSearchingOnline = false) }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSearchingOnline = true) }
+            val results = placeSearcher.search(query, bounds)
+            _uiState.update {
+                it.copy(
+                    onlineSearchResults = results,
+                    isSearchingOnline = false,
+                    lastGpxMessage = if (results.isEmpty()) "Онлайн-поиск ничего не вернул (проверьте сеть)" else null
+                )
+            }
+        }
     }
 
     fun saveSelectedPlace() {
@@ -427,20 +458,25 @@ class MapViewModel @Inject constructor(
         }
     }
 
-    fun buildOfflineRouteTo(place: MapPlace) {
+    fun buildOfflineRouteTo(
+        place: MapPlace,
+        profile: RoutingProfile = _uiState.value.selectedRoutingProfile
+    ) {
         val origin = _uiState.value.currentLocation?.point
         if (origin == null) {
             _uiState.update { it.copy(lastGpxMessage = "Сначала дождитесь координат GPS для маршрута") }
             return
         }
         viewModelScope.launch {
-            offlineRouter.calculateRoute(origin, place.point)
+            _uiState.update { it.copy(selectedRoutingProfile = profile, selectedPlace = place) }
+            offlineRouter.calculateRoute(origin, place.point, profile)
                 .onSuccess { route ->
+                    val modeLabel = if (route.isFallbackStraightLine) "офлайн по прямой" else "по дорогам"
                     _uiState.update {
                         it.copy(
                             selectedPlace = place,
                             previewRoute = route,
-                            lastGpxMessage = "Маршрут построен (${route.totalDistanceMeters.roundToInt()} м)"
+                            lastGpxMessage = "Маршрут $modeLabel (${route.totalDistanceMeters.roundToInt()} м)"
                         )
                     }
                 }
@@ -448,6 +484,27 @@ class MapViewModel @Inject constructor(
                     _uiState.update { it.copy(lastGpxMessage = "Ошибка маршрута: ${err.message}") }
                 }
         }
+    }
+
+    fun changeRoutingProfile(profile: RoutingProfile) {
+        _uiState.update { it.copy(selectedRoutingProfile = profile) }
+        val place = _uiState.value.selectedPlace ?: return
+        buildOfflineRouteTo(place, profile)
+    }
+
+    fun startRouteNavigation() {
+        _uiState.update {
+            it.copy(
+                isNavigatingRoute = true,
+                followUser = true,
+                recenterTrigger = it.recenterTrigger + 1,
+                lastGpxMessage = "Навигация запущена"
+            )
+        }
+    }
+
+    fun stopRouteNavigation() {
+        _uiState.update { it.copy(isNavigatingRoute = false, previewRoute = null) }
     }
 
     private suspend fun pushFixToWatchIfConnected(fix: LocationFix) {

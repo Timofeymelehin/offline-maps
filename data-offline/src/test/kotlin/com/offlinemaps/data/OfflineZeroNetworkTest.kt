@@ -11,6 +11,7 @@ import com.offlinemaps.data.db.TrackPointEntity
 import com.offlinemaps.data.db.WaypointDao
 import com.offlinemaps.data.db.WaypointEntity
 import com.offlinemaps.data.repository.LocalOfflineRouter
+import com.offlinemaps.data.repository.OsrmInstructionFormatter
 import com.offlinemaps.data.repository.TrackRecorderImpl
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -95,7 +96,7 @@ class OfflineZeroNetworkTest {
 
     @Test
     fun localOfflineRouterFallsBackCleanlyWithoutNetworkOrGraph() = runTest {
-        val router = LocalOfflineRouter(FakeEmptyRegionDao())
+        val router = LocalOfflineRouter(FakeEmptyRegionDao(), offlineOnly = true)
         val origin = GeoPoint(56.3269, 44.0059)
         val dest = GeoPoint(56.3369, 44.0059)
 
@@ -104,6 +105,54 @@ class OfflineZeroNetworkTest {
         assertTrue("Expected ~1112 m, got ${route.totalDistanceMeters}", route.totalDistanceMeters in 1100.0..1130.0)
         assertEquals(2, route.geometry.size)
         assertFalse(router.isRoutingGraphAvailable("rf_nizhny_novgorod"))
+    }
+
+    @Test
+    fun osrmInstructionFormatterProducesNaturalRussianText() {
+        assertEquals(
+            "Поверните направо на ул. Большая Покровская",
+            OsrmInstructionFormatter.formatRu("turn", "right", "ул. Большая Покровская")
+        )
+        assertEquals(
+            "Вы прибыли в точку назначения",
+            OsrmInstructionFormatter.formatRu("arrive", null, "")
+        )
+        assertEquals(
+            "На кольце выезд на пл. Минина",
+            OsrmInstructionFormatter.formatRu("roundabout", "right", "пл. Минина")
+        )
+    }
+
+    @Test
+    fun osrmResponseParserExtractsRoadGeometryAndSteps() {
+        val sampleJson = """
+            {
+              "code": "Ok",
+              "routes": [{
+                "distance": 1250.5,
+                "duration": 180.0,
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [[44.0059, 56.3269], [44.0010, 56.3240], [43.9960, 56.3210]]
+                },
+                "legs": [{
+                  "steps": [
+                    { "distance": 600.0, "name": "ул. Пискунова", "maneuver": { "type": "depart", "location": [44.0059, 56.3269] } },
+                    { "distance": 650.5, "name": "ул. Минина", "maneuver": { "type": "turn", "modifier": "left", "location": [44.0010, 56.3240] } },
+                    { "distance": 0.0, "name": "", "maneuver": { "type": "arrive", "location": [43.9960, 56.3210] } }
+                  ]
+                }]
+              }]
+            }
+        """.trimIndent()
+
+        val parsed = LocalOfflineRouter.parseOsrmResponse(sampleJson, RoutingProfile.CAR)
+        assertTrue(parsed != null)
+        assertFalse(parsed!!.isFallbackStraightLine)
+        assertEquals(3, parsed.geometry.size)
+        assertEquals(3, parsed.steps.size)
+        assertEquals(1250.5, parsed.totalDistanceMeters, 0.1)
+        assertEquals("Поверните налево на ул. Минина", parsed.steps[1].instruction)
     }
 
     private class FakeTrackDao : TrackDao {

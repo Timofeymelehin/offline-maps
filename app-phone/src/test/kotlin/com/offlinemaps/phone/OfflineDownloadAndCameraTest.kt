@@ -2,8 +2,10 @@ package com.offlinemaps.phone
 
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.RegionStatus
+import com.offlinemaps.phone.map.HeadingConeBuilder
 import com.offlinemaps.phone.map.OfflineDownloadCompletionGuard
 import com.offlinemaps.phone.places.MapPlace
+import com.offlinemaps.phone.places.NominatimPlaceSearcher
 import com.offlinemaps.phone.places.PlaceCategoryMapper
 import com.offlinemaps.phone.places.PlaceExtractor
 import com.offlinemaps.phone.places.PlaceFilterGroup
@@ -158,5 +160,44 @@ class OfflineDownloadAndCameraTest {
         val searched = PlaceExtractor.filterAndSort(places, PlaceFilterGroup.ALL, "парк", origin)
         assertEquals(1, searched.size)
         assertEquals("Парк", searched.first().name)
+    }
+
+    @Test
+    fun headingConeBuilderFormsClosedDirectionalSector() {
+        val center = GeoPoint(56.3269, 44.0059)
+        val northCone = HeadingConeBuilder.buildSectorPoints(center, headingDegrees = 0f, radiusMeters = 120.0)
+        assertEquals(center, northCone.first())
+        assertEquals(center, northCone.last())
+        assertTrue(northCone.size >= 10)
+        // Midpoint of north cone must lie strictly north of center.
+        val mid = northCone[northCone.size / 2]
+        assertTrue(mid.latitude > center.latitude)
+        assertEquals(center.longitude, mid.longitude, 0.0002)
+
+        val eastCone = HeadingConeBuilder.buildSectorPoints(center, headingDegrees = 90f, radiusMeters = 120.0)
+        val eastMid = eastCone[eastCone.size / 2]
+        assertTrue(eastMid.longitude > center.longitude)
+    }
+
+    @Test
+    fun nominatimParserExtractsLocalizedPlaces() {
+        val sample = """
+            [
+              {
+                "place_id": 101,
+                "lat": "56.3245",
+                "lon": "44.0012",
+                "name": "Кафе Счастье",
+                "display_name": "Кафе Счастье, Большая Покровская улица, Нижний Новгород",
+                "category": "amenity",
+                "type": "cafe"
+              }
+            ]
+        """.trimIndent()
+        val parsed = NominatimPlaceSearcher.parseNominatimJson(sample)
+        assertEquals(1, parsed.size)
+        assertEquals("Кафе Счастье", parsed.first().name)
+        assertEquals("Кафе", parsed.first().categoryLabelRu)
+        assertEquals(PlaceFilterGroup.FOOD, parsed.first().filterGroup)
     }
 }
