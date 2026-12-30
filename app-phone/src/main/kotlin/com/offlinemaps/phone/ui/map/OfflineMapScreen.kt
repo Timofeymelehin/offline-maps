@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Construction
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Directions
 import androidx.compose.material.icons.filled.DirectionsBike
 import androidx.compose.material.icons.filled.DirectionsCar
@@ -41,6 +42,9 @@ import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsNotFixed
 import androidx.compose.material.icons.filled.GpsOff
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.LocalParking
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Pause
@@ -49,9 +53,16 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.ReportProblem
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.Traffic
+import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Watch
+import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -91,6 +102,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -106,6 +118,8 @@ import com.offlinemaps.core.model.GnssStatusInfo
 import com.offlinemaps.core.model.OfflineRegion
 import com.offlinemaps.core.model.OfflineRoute
 import com.offlinemaps.core.model.RoutingProfile
+import com.offlinemaps.core.model.SavedPlaceSlot
+import com.offlinemaps.core.model.SearchHistoryEntry
 import com.offlinemaps.core.model.TileFormat
 import com.offlinemaps.core.sync.SyncConnectionState
 import com.offlinemaps.phone.map.HeadingConeBuilder
@@ -127,6 +141,7 @@ import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.RasterLayer
+import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.RasterSource
 import org.maplibre.android.style.sources.TileSet
@@ -141,7 +156,14 @@ import kotlin.math.roundToInt
 private const val SOURCE_TRAFFIC = "source_traffic_flow"
 private const val LAYER_TRAFFIC = "layer_traffic_flow"
 private const val LAYER_TRAFFIC_ROAD_HIGHLIGHT = "layer_traffic_road_highlight"
+private const val LAYER_HOUSENUMBERS = "layer_housenumbers"
 private const val LAYER_POI_INTERACTIVE = "layer_poi_interactive"
+private const val SOURCE_RULER = "source_ruler"
+private const val LAYER_RULER_LINE = "layer_ruler_line"
+private const val LAYER_RULER_POINTS = "layer_ruler_points"
+private const val SOURCE_SPEED_CAMERAS = "source_speed_cameras"
+private const val LAYER_SPEED_CAMERAS = "layer_speed_cameras"
+private const val OPENFREEMAP_DARK_STYLE_URL = "https://tiles.openfreemap.org/styles/dark"
 private const val SOURCE_TRAFFIC_INCIDENTS = "source_traffic_incidents"
 private const val LAYER_TRAFFIC_INCIDENTS = "layer_traffic_incidents"
 private const val SOURCE_TRACK = "source_active_track"
@@ -189,11 +211,18 @@ fun OfflineMapScreen(
     var currentZoom by remember { mutableDoubleStateOf(12.0) }
     var lastHandledRecenter by remember { mutableIntStateOf(0) }
     var lastTrafficKey by remember { mutableStateOf("") }
+    var lastAppliedNightMode by remember { mutableStateOf(state.isNightMap) }
     var didInitialCenter by remember { mutableStateOf(false) }
     var showDownloadAreaDialog by remember { mutableStateOf(false) }
     var showTrafficSettingsDialog by remember { mutableStateOf(false) }
     var showPlacesSheet by remember { mutableStateOf(false) }
     var pendingBounds by remember { mutableStateOf<BoundingBox?>(null) }
+
+    val hostView = LocalView.current
+    DisposableEffect(state.isNavigatingRoute) {
+        hostView.keepScreenOn = state.isNavigatingRoute
+        onDispose { hostView.keepScreenOn = false }
+    }
 
     LaunchedEffect(permissionGrantTick) {
         if (permissionGrantTick > 0) {
@@ -206,23 +235,52 @@ fun OfflineMapScreen(
         MapView(context).apply { onCreate(null) }
     }
 
-    // Recenter & zoom directly whenever the user taps MyLocation OR on the very first fix.
-    // Never blocked by map.style == null!
-    LaunchedEffect(mapInstance, state.recenterTrigger, state.currentLocation?.timestampMs) {
+    // Recenter & zoom directly whenever the user taps MyLocation, navigates (3D Heading-Up), or on first fix.
+    LaunchedEffect(mapInstance, state.recenterTrigger, state.currentLocation?.timestampMs, state.isNavigatingRoute) {
         val map = mapInstance ?: return@LaunchedEffect
         val loc = state.currentLocation ?: return@LaunchedEffect
         val forceRecenter = state.recenterTrigger != lastHandledRecenter
-        if (forceRecenter || !didInitialCenter) {
+        if (state.isNavigatingRoute) {
+            lastHandledRecenter = state.recenterTrigger
+            didInitialCenter = true
+            val bearing = loc.bearingDegrees?.toDouble() ?: state.headingDegrees.toDouble()
+            map.animateCamera(
+                CameraUpdateFactory.newCameraPosition(
+                    CameraPosition.Builder()
+                        .target(LatLng(loc.point.latitude, loc.point.longitude))
+                        .zoom(16.8)
+                        .tilt(45.0)
+                        .bearing(bearing)
+                        .build()
+                ),
+                450
+            )
+        } else if (forceRecenter || !didInitialCenter) {
             lastHandledRecenter = state.recenterTrigger
             didInitialCenter = true
             val targetZoom = CameraZoomHelper.targetZoomForRecenter(map.cameraPosition.zoom)
             map.animateCamera(
-                CameraUpdateFactory.newLatLngZoom(
-                    LatLng(loc.point.latitude, loc.point.longitude),
-                    targetZoom
+                CameraUpdateFactory.newCameraPosition(
+                    CameraPosition.Builder()
+                        .target(LatLng(loc.point.latitude, loc.point.longitude))
+                        .zoom(targetZoom)
+                        .tilt(0.0)
+                        .build()
                 ),
                 600
             )
+        }
+    }
+
+    LaunchedEffect(mapInstance, state.isNightMap) {
+        val map = mapInstance ?: return@LaunchedEffect
+        if (state.isNightMap != lastAppliedNightMode) {
+            lastAppliedNightMode = state.isNightMap
+            map.setStyle(buildStyleBuilder(latestState.activeRegion, state.isNightMap)) { style ->
+                ensureOverlayLayers(style, state.isNightMap)
+                lastTrafficKey = syncTrafficRasterLayer(style, latestState)
+                updateGeoJsonSources(style, latestState, currentZoom)
+            }
         }
     }
 
@@ -250,8 +308,8 @@ fun OfflineMapScreen(
                     map.uiSettings.isCompassEnabled = false
                     map.uiSettings.isAttributionEnabled = false
                     map.uiSettings.isLogoEnabled = false
-                    map.setStyle(buildStyleBuilder(latestState.activeRegion)) { style ->
-                        ensureOverlayLayers(style)
+                    map.setStyle(buildStyleBuilder(latestState.activeRegion, latestState.isNightMap)) { style ->
+                        ensureOverlayLayers(style, latestState.isNightMap)
                         lastTrafficKey = syncTrafficRasterLayer(style, latestState)
                         updateGeoJsonSources(style, latestState, currentZoom)
                     }
@@ -259,6 +317,10 @@ fun OfflineMapScreen(
                         currentZoom = map.cameraPosition.zoom
                     }
                     map.addOnMapClickListener { latLng ->
+                        if (latestState.isRulerMode) {
+                            viewModel.addRulerPoint(GeoPoint(latLng.latitude, latLng.longitude))
+                            return@addOnMapClickListener true
+                        }
                         val screenPt = map.projection.toScreenLocation(latLng)
                         val pad = 32f * context.resources.displayMetrics.density
                         val hitBox = RectF(
@@ -323,6 +385,92 @@ fun OfflineMapScreen(
                 wearSyncState = state.wearSyncState,
                 regionName = state.activeRegion?.name ?: "OpenFreeMap (онлайн / кэш)"
             )
+
+            if (state.isNavigatingRoute && state.previewRoute?.steps?.isNotEmpty() == true) {
+                val nextStep = state.previewRoute!!.steps.first()
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF0D47A1).copy(alpha = 0.96f),
+                    tonalElevation = 6.dp
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = nextStep.instruction,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "${formatDistance(nextStep.distanceMeters)} • ${state.speedKmh} км/ч",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFBBDEFB)
+                            )
+                        }
+                        IconButton(onClick = viewModel::toggleVoiceMute) {
+                            Icon(
+                                imageVector = if (state.isVoiceMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                                contentDescription = "Голос",
+                                tint = Color.White
+                            )
+                        }
+                    }
+                }
+            }
+
+            state.speedCameraAlert?.let { alert ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFFD32F2F).copy(alpha = 0.95f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Speed, contentDescription = null, tint = Color.White)
+                        Text(
+                            text = "Камера скорости через ${alert.distanceMeters.roundToInt()} м",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            if (state.isRulerMode) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF6A1B9A).copy(alpha = 0.94f)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Линейка: ${formatDistance(state.rulerDistanceMeters)} (${state.rulerPoints.size} т.)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White
+                        )
+                        Row {
+                            IconButton(onClick = viewModel::undoRulerPoint) {
+                                Icon(Icons.Default.Undo, contentDescription = "Отменить точку", tint = Color.White)
+                            }
+                            IconButton(onClick = viewModel::clearRuler) {
+                                Icon(Icons.Default.Close, contentDescription = "Очистить", tint = Color.White)
+                            }
+                        }
+                    }
+                }
+            }
 
             if (state.trafficConfig.isEnabled) {
                 TrafficControlBar(
@@ -427,6 +575,32 @@ fun OfflineMapScreen(
                 Icon(Icons.Default.Place, contentDescription = "Места")
             }
             FilledTonalIconButton(
+                onClick = viewModel::toggleNightMap
+            ) {
+                Icon(
+                    imageVector = if (state.isNightMap) Icons.Default.LightMode else Icons.Default.DarkMode,
+                    contentDescription = "День / Ночь"
+                )
+            }
+            FilledTonalIconButton(
+                onClick = viewModel::toggleRulerMode,
+                colors = if (state.isRulerMode) {
+                    IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = Color(0xFFAB47BC),
+                        contentColor = Color.White
+                    )
+                } else {
+                    IconButtonDefaults.filledTonalIconButtonColors()
+                }
+            ) {
+                Icon(Icons.Default.Straighten, contentDescription = "Линейка")
+            }
+            FilledTonalIconButton(
+                onClick = { viewModel.addSpeedCameraHere(mapCenterPoint(mapInstance)) }
+            ) {
+                Icon(Icons.Default.Speed, contentDescription = "+ Камера")
+            }
+            FilledTonalIconButton(
                 onClick = { viewModel.toggleTraffic() },
                 colors = if (state.trafficConfig.isEnabled) {
                     IconButtonDefaults.filledTonalIconButtonColors(
@@ -526,10 +700,12 @@ fun OfflineMapScreen(
             RecordingControlBar(
                 recordingState = state.recordingState,
                 powerProfileLabel = state.powerProfile.name,
+                speedKmh = state.speedKmh,
                 onStart = viewModel::startRecording,
                 onTogglePause = viewModel::togglePauseRecording,
                 onStop = viewModel::stopRecording,
-                onAddWaypoint = viewModel::addWaypointAtCurrentLocation
+                onAddWaypoint = viewModel::addWaypointAtCurrentLocation,
+                onShareGpx = viewModel::shareActiveOrLatestTrackGpx
             )
         }
     }
@@ -604,10 +780,28 @@ fun OfflineMapScreen(
         }
         PlacesBrowserSheet(
             places = state.visibleMapPlaces,
+            offlineResults = state.offlineSearchResults,
             onlineResults = state.onlineSearchResults,
+            searchHistory = state.searchHistory,
+            hasHome = state.homeSlot != null,
+            hasWork = state.workSlot != null,
+            hasParking = state.parkingSlot != null,
             isSearchingOnline = state.isSearchingOnline,
             referencePoint = state.currentLocation?.point ?: mapCenterPoint(mapInstance) ?: GeoPoint(56.3269, 44.0059),
-            onSearchOnline = { query -> viewModel.searchPlacesOnline(query, visibleBounds) },
+            onSlotTap = { slot ->
+                showPlacesSheet = false
+                viewModel.navigateToSlot(slot)
+            },
+            onSaveParking = {
+                viewModel.saveSlotAtCurrentOrSelected(SavedPlaceSlot.PARKING)
+            },
+            onSaveHome = {
+                viewModel.saveSlotAtCurrentOrSelected(SavedPlaceSlot.HOME)
+            },
+            onSaveWork = {
+                viewModel.saveSlotAtCurrentOrSelected(SavedPlaceSlot.WORK)
+            },
+            onSearchOnline = { query -> viewModel.searchPlacesHybrid(query, visibleBounds) },
             onDismiss = { showPlacesSheet = false },
             onSelectPlace = { place ->
                 showPlacesSheet = false
@@ -770,9 +964,18 @@ private fun SelectedPlaceCard(
 @Composable
 private fun PlacesBrowserSheet(
     places: List<MapPlace>,
+    offlineResults: List<MapPlace>,
     onlineResults: List<MapPlace>,
+    searchHistory: List<SearchHistoryEntry>,
+    hasHome: Boolean,
+    hasWork: Boolean,
+    hasParking: Boolean,
     isSearchingOnline: Boolean,
     referencePoint: GeoPoint,
+    onSlotTap: (SavedPlaceSlot) -> Unit,
+    onSaveParking: () -> Unit,
+    onSaveHome: () -> Unit,
+    onSaveWork: () -> Unit,
     onSearchOnline: (String) -> Unit,
     onDismiss: () -> Unit,
     onSelectPlace: (MapPlace) -> Unit
@@ -780,9 +983,9 @@ private fun PlacesBrowserSheet(
     var query by remember { mutableStateOf("") }
     var selectedGroup by remember { mutableStateOf(PlaceFilterGroup.ALL) }
 
-    val combined = remember(places, onlineResults) {
+    val combined = remember(places, offlineResults, onlineResults) {
         val map = LinkedHashMap<String, MapPlace>()
-        (places + onlineResults).forEach { p ->
+        (offlineResults + places + onlineResults).forEach { p ->
             map.putIfAbsent("${p.name.lowercase()}|${p.categoryKey}", p)
         }
         map.values.toList()
@@ -795,11 +998,39 @@ private fun PlacesBrowserSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.78f)
+                .fillMaxHeight(0.82f)
                 .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text("Места и поиск (${filtered.size})", style = MaterialTheme.typography.titleLarge)
+
+            // Quick slots: Home, Work, Parking (save if empty, navigate if saved)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilterChip(
+                    selected = hasHome,
+                    onClick = { if (hasHome) onSlotTap(SavedPlaceSlot.HOME) else onSaveHome() },
+                    label = { Text(if (hasHome) "Дом" else "+ Дом", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = { Icon(Icons.Default.Home, null, Modifier.size(16.dp)) }
+                )
+                FilterChip(
+                    selected = hasWork,
+                    onClick = { if (hasWork) onSlotTap(SavedPlaceSlot.WORK) else onSaveWork() },
+                    label = { Text(if (hasWork) "Работа" else "+ Работа", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = { Icon(Icons.Default.Work, null, Modifier.size(16.dp)) }
+                )
+                FilterChip(
+                    selected = hasParking,
+                    onClick = { if (hasParking) onSlotTap(SavedPlaceSlot.PARKING) else onSaveParking() },
+                    label = { Text(if (hasParking) "К машине" else "Парковка", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = { Icon(Icons.Default.LocalParking, null, Modifier.size(16.dp)) }
+                )
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -818,6 +1049,26 @@ private fun PlacesBrowserSheet(
                     enabled = query.trim().length >= 2 && !isSearchingOnline
                 ) {
                     Text(if (isSearchingOnline) "…" else "Найти")
+                }
+            }
+
+            if (query.isEmpty() && searchHistory.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    searchHistory.take(6).forEach { entry ->
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                query = entry.query
+                                onSearchOnline(entry.query)
+                            },
+                            label = { Text(entry.query, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
                 }
             }
             Row(
@@ -1058,7 +1309,8 @@ private fun mapCenterPoint(map: MapLibreMap?): GeoPoint? {
     return GeoPoint(target.latitude, target.longitude)
 }
 
-private fun buildStyleBuilder(region: OfflineRegion?): Style.Builder = when {
+private fun buildStyleBuilder(region: OfflineRegion?, isNightMap: Boolean = false): Style.Builder = when {
+    isNightMap -> Style.Builder().fromUri(OPENFREEMAP_DARK_STYLE_URL)
     region?.format == TileFormat.MBTILES && !region.localPath.isNullOrBlank() ->
         Style.Builder().fromJson(buildOfflineMbtilesStyleJson(region.localPath!!))
     region?.format == TileFormat.MAPLIBRE_OFFLINE && !region.styleUrl.isNullOrBlank() ->
@@ -1280,10 +1532,12 @@ private fun ScaleBar(latitude: Double, zoom: Double) {
 private fun RecordingControlBar(
     recordingState: RecordingState,
     powerProfileLabel: String,
+    speedKmh: Int,
     onStart: () -> Unit,
     onTogglePause: () -> Unit,
     onStop: () -> Unit,
-    onAddWaypoint: () -> Unit
+    onAddWaypoint: () -> Unit,
+    onShareGpx: () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -1301,7 +1555,10 @@ private fun RecordingControlBar(
             when (recordingState) {
                 is RecordingState.Idle -> {
                     Column {
-                        Text("Готов к записи", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = if (speedKmh > 0) "$speedKmh км/ч • готов" else "Готов к записи",
+                            style = MaterialTheme.typography.titleSmall
+                        )
                         Text(
                             text = "Профиль: $powerProfileLabel",
                             style = MaterialTheme.typography.labelSmall,
@@ -1334,12 +1591,15 @@ private fun RecordingControlBar(
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text(
-                            text = "${recordingState.pointCount} точек • ${recordingState.elapsedSeconds} с",
+                            text = "${recordingState.pointCount} т. • $speedKmh км/ч",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        FilledTonalIconButton(onClick = onShareGpx) {
+                            Icon(Icons.Default.Share, contentDescription = "Поделиться GPX")
+                        }
                         FilledTonalIconButton(onClick = onAddWaypoint) {
                             Icon(Icons.Default.AddLocationAlt, contentDescription = "Точка")
                         }
@@ -1384,12 +1644,31 @@ private fun buildOfflineMbtilesStyleJson(localPath: String): String = """
     }
 """.trimIndent()
 
-private fun ensureOverlayLayers(style: Style) {
-    // Make OpenFreeMap shops, cafes, restaurants & POIs appear much earlier (zoom 13–14 instead of 17).
+private fun ensureOverlayLayers(style: Style, isNightMap: Boolean = false) {
+    // Make OpenFreeMap shops, cafes, restaurants, POIs & house numbers appear clearly.
     if (style.getSource("openmaptiles") != null) {
         style.getLayer("poi_r1")?.setMinZoom(13f)
         style.getLayer("poi_r7")?.setMinZoom(13.5f)
         style.getLayer("poi_r20")?.setMinZoom(14f)
+
+        if (style.getLayer(LAYER_HOUSENUMBERS) == null) {
+            val houseLabels = SymbolLayer(LAYER_HOUSENUMBERS, "openmaptiles").apply {
+                setSourceLayer("housenumber")
+                minZoom = 15.5f
+                setProperties(
+                    PropertyFactory.textField(Expression.get("housenumber")),
+                    PropertyFactory.textSize(11f),
+                    PropertyFactory.textColor(
+                        if (isNightMap) AndroidColor.parseColor("#CFD8DC") else AndroidColor.parseColor("#37474F")
+                    ),
+                    PropertyFactory.textHaloColor(
+                        if (isNightMap) AndroidColor.parseColor("#11161A") else AndroidColor.WHITE
+                    ),
+                    PropertyFactory.textHaloWidth(1.5f)
+                )
+            }
+            style.addLayer(houseLabels)
+        }
 
         if (style.getLayer(LAYER_POI_INTERACTIVE) == null) {
             val poiDots = CircleLayer(LAYER_POI_INTERACTIVE, "openmaptiles").apply {
@@ -1539,6 +1818,35 @@ private fun ensureOverlayLayers(style: Style) {
             )
         )
     }
+    if (style.getSource(SOURCE_SPEED_CAMERAS) == null) {
+        style.addSource(GeoJsonSource(SOURCE_SPEED_CAMERAS))
+        style.addLayer(
+            CircleLayer(LAYER_SPEED_CAMERAS, SOURCE_SPEED_CAMERAS).withProperties(
+                PropertyFactory.circleColor(AndroidColor.parseColor("#D50000")),
+                PropertyFactory.circleRadius(8f),
+                PropertyFactory.circleStrokeWidth(2.5f),
+                PropertyFactory.circleStrokeColor(AndroidColor.YELLOW)
+            )
+        )
+    }
+    if (style.getSource(SOURCE_RULER) == null) {
+        style.addSource(GeoJsonSource(SOURCE_RULER))
+        style.addLayer(
+            LineLayer(LAYER_RULER_LINE, SOURCE_RULER).withProperties(
+                PropertyFactory.lineColor(AndroidColor.parseColor("#AB47BC")),
+                PropertyFactory.lineWidth(4f),
+                PropertyFactory.lineDasharray(arrayOf(1.5f, 1.5f))
+            )
+        )
+        style.addLayer(
+            CircleLayer(LAYER_RULER_POINTS, SOURCE_RULER).withProperties(
+                PropertyFactory.circleColor(AndroidColor.parseColor("#CE93D8")),
+                PropertyFactory.circleRadius(6f),
+                PropertyFactory.circleStrokeWidth(2f),
+                PropertyFactory.circleStrokeColor(AndroidColor.WHITE)
+            )
+        )
+    }
     if (style.getSource(SOURCE_USER_HEADING) == null) {
         style.addSource(GeoJsonSource(SOURCE_USER_HEADING))
         style.addLayer(
@@ -1578,9 +1886,28 @@ private fun updateGeoJsonSources(style: Style, state: MapUiState, currentZoom: D
         }
     }
     style.getSourceAs<GeoJsonSource>(SOURCE_WAYPOINTS)?.let { src ->
-        val regular = state.waypoints.filter { !it.category.startsWith("traffic_") }
+        val regular = state.waypoints.filter {
+            !it.category.startsWith("traffic_") && it.category != "speed_camera"
+        }
         val features = regular.map {
             Feature.fromGeometry(Point.fromLngLat(it.point.longitude, it.point.latitude))
+        }
+        src.setGeoJson(FeatureCollection.fromFeatures(features))
+    }
+    style.getSourceAs<GeoJsonSource>(SOURCE_SPEED_CAMERAS)?.let { src ->
+        val cameras = state.waypoints.filter { it.category == "speed_camera" }
+        val features = cameras.map {
+            Feature.fromGeometry(Point.fromLngLat(it.point.longitude, it.point.latitude))
+        }
+        src.setGeoJson(FeatureCollection.fromFeatures(features))
+    }
+    style.getSourceAs<GeoJsonSource>(SOURCE_RULER)?.let { src ->
+        val pts = state.rulerPoints
+        val features = buildList {
+            if (pts.size >= 2) {
+                add(Feature.fromGeometry(LineString.fromLngLats(pts.map { Point.fromLngLat(it.longitude, it.latitude) })))
+            }
+            pts.forEach { add(Feature.fromGeometry(Point.fromLngLat(it.longitude, it.latitude))) }
         }
         src.setGeoJson(FeatureCollection.fromFeatures(features))
     }

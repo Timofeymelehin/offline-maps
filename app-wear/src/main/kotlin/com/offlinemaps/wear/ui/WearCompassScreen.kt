@@ -105,20 +105,28 @@ fun WearCompassScreen(
                 )
                 Spacer(Modifier.height(4.dp))
 
-                val distanceText = state.distanceToTargetMeters?.let { dist ->
-                    if (dist >= 1000.0) String.format(Locale.US, "%.2f км", dist / 1000.0)
-                    else "${dist.roundToInt()} м"
-                } ?: "${state.headingDegrees.roundToInt()}°"
+                val turn = state.activeTurn
+                val distanceText = if (turn != null) {
+                    if (turn.distanceToTurnMeters >= 1000) String.format(Locale.US, "%.1f км", turn.distanceToTurnMeters / 1000.0)
+                    else "${turn.distanceToTurnMeters} м"
+                } else {
+                    state.distanceToTargetMeters?.let { dist ->
+                        if (dist >= 1000.0) String.format(Locale.US, "%.2f км", dist / 1000.0)
+                        else "${dist.roundToInt()} м"
+                    } ?: "${state.headingDegrees.roundToInt()}°"
+                }
 
                 Text(
                     text = distanceText,
                     fontSize = 26.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    color = Color.White
+                    color = if (turn != null) Color(0xFF29B6F6) else Color.White
                 )
 
                 Text(
-                    text = state.targetWaypoint?.name ?: (state.fix?.let { "±${it.accuracyMeters.roundToInt()} м" } ?: "Поиск…"),
+                    text = turn?.instruction?.take(28)
+                        ?: state.targetWaypoint?.name
+                        ?: (state.fix?.let { "±${it.accuracyMeters.roundToInt()} м" } ?: "Поиск…"),
                     fontSize = 11.sp,
                     color = Color(0xFFB0BEC5)
                 )

@@ -1,6 +1,7 @@
 package com.offlinemaps.data.repository
 
 import com.offlinemaps.core.contract.OfflineRouter
+import com.offlinemaps.core.contract.RouteCacheRepository
 import com.offlinemaps.core.geo.GeoMath
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.OfflineRoute
@@ -62,14 +63,21 @@ object OsrmInstructionFormatter {
 @Singleton
 class LocalOfflineRouter private constructor(
     private val regionDao: OfflineRegionDao,
+    private val routeCache: RouteCacheRepository?,
     private val allowOnlineOsrm: Boolean
 ) : OfflineRouter {
 
     @Inject
-    constructor(regionDao: OfflineRegionDao) : this(regionDao, allowOnlineOsrm = true)
+    constructor(
+        regionDao: OfflineRegionDao,
+        routeCache: RouteCacheRepository
+    ) : this(regionDao, routeCache, allowOnlineOsrm = true)
 
-    internal constructor(regionDao: OfflineRegionDao, offlineOnly: Boolean, unused: Unit = Unit) :
-        this(regionDao, allowOnlineOsrm = !offlineOnly)
+    internal constructor(
+        regionDao: OfflineRegionDao,
+        offlineOnly: Boolean,
+        routeCache: RouteCacheRepository? = null
+    ) : this(regionDao, routeCache, allowOnlineOsrm = !offlineOnly)
 
     override suspend fun calculateRoute(
         origin: GeoPoint,
@@ -87,22 +95,27 @@ class LocalOfflineRouter private constructor(
                     destination.longitude in region.minLon..region.maxLon
             }
 
-            if (hasLocalGraph) {
-                // Local native GraphHopper/BRouter engine integration point.
-                if (allowOnlineOsrm) {
-                    queryOsrmOrNull(origin, destination, profile)
-                        ?: buildFallbackRoute(origin, destination, profile)
-                } else {
-                    buildFallbackRoute(origin, destination, profile)
+            // 1. Check offline Room route cache first so previously built routes work 100% offline.
+            val cached = routeCache?.findCachedRoute(origin, destination, profile)
+            if (cached != null) return@runCatching cached.route
+
+            // 2. If online and allowed, compute real road route via keyless OSRM and cache it!
+            val resolved = if (allowOnlineOsrm) {
+                queryOsrmOrNull(origin, destination, profile)?.also { onlineRoute ->
+                    routeCache?.saveRoute(
+                        destinationName = "Маршрут",
+                        origin = origin,
+                        destination = destination,
+                        route = onlineRoute,
+                        markActive = false
+                    )
                 }
             } else {
-                if (allowOnlineOsrm) {
-                    queryOsrmOrNull(origin, destination, profile)
-                        ?: buildFallbackRoute(origin, destination, profile)
-                } else {
-                    buildFallbackRoute(origin, destination, profile)
-                }
+                null
             }
+
+            // 3. Offline fallback direct-bearing route.
+            resolved ?: buildFallbackRoute(origin, destination, profile)
         }
     }
 

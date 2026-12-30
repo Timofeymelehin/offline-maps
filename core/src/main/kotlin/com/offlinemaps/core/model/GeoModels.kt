@@ -212,3 +212,39 @@ data class OfflineRoute(
     val steps: List<RouteStep> = emptyList(),
     val isFallbackStraightLine: Boolean = false
 )
+
+enum class SavedPlaceSlot {
+    HOME,
+    WORK,
+    PARKING
+}
+
+@Serializable
+data class CachedPlace(
+    val id: String,
+    val name: String,
+    val categoryKey: String,
+    val categoryLabelRu: String,
+    val point: GeoPoint,
+    val subtitle: String? = null,
+    val slot: SavedPlaceSlot? = null,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class SearchHistoryEntry(
+    val query: String,
+    val timestampMs: Long
+)
+
+@Serializable
+data class SavedRoute(
+    val id: Long = 0L,
+    val destinationName: String,
+    val origin: GeoPoint,
+    val destination: GeoPoint,
+    val profile: RoutingProfile,
+    val route: OfflineRoute,
+    val isActive: Boolean = false,
+    val createdAtMs: Long = 0L
+)

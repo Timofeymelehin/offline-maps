@@ -29,6 +29,7 @@ data class WearUiState(
     val mode: WearMode = WearMode.AUTONOMOUS,
     val fix: LocationFix? = null,
     val targetWaypoint: Waypoint? = null,
+    val activeTurn: SyncPacket.NavigationTurnPacket? = null,
     val distanceToTargetMeters: Double? = null,
     val arrowAngleDegrees: Float = 0f,
     val headingDegrees: Float = 0f,
@@ -70,6 +71,11 @@ class WearNavigationViewModel @Inject constructor(
         viewModelScope.launch {
             coordinator.nearbyPois.collect { pois ->
                 _uiState.update { recalculateTargetVector(it.copy(targetWaypoint = pois.firstOrNull())) }
+            }
+        }
+        viewModelScope.launch {
+            coordinator.activeTurn.collect { turn ->
+                _uiState.update { it.copy(activeTurn = turn) }
             }
         }
         viewModelScope.launch {

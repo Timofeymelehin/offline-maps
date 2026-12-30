@@ -13,11 +13,19 @@ import androidx.lifecycle.viewModelScope
 import com.offlinemaps.core.contract.InstallProgress
 import com.offlinemaps.core.contract.LocationProvider
 import com.offlinemaps.core.contract.OfflineMapRepository
+import com.offlinemaps.core.contract.OfflinePlaceIndexRepository
 import com.offlinemaps.core.contract.OfflineRouter
 import com.offlinemaps.core.contract.RecordingState
+import com.offlinemaps.core.contract.RouteCacheRepository
 import com.offlinemaps.core.contract.TrackRecorder
 import com.offlinemaps.core.contract.WearSyncTransport
+import com.offlinemaps.core.geo.GeoMath
+import com.offlinemaps.core.geo.OffRouteDetector
+import com.offlinemaps.core.geo.RulerCalculator
+import com.offlinemaps.core.geo.SpeedCameraAlert
+import com.offlinemaps.core.geo.SpeedCameraAlertDetector
 import com.offlinemaps.core.model.BoundingBox
+import com.offlinemaps.core.model.CachedPlace
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.GnssStatusInfo
 import com.offlinemaps.core.model.LocationFix
@@ -26,14 +34,20 @@ import com.offlinemaps.core.model.OfflineRoute
 import com.offlinemaps.core.model.PowerProfile
 import com.offlinemaps.core.model.RegionStatus
 import com.offlinemaps.core.model.RoutingProfile
+import com.offlinemaps.core.model.SavedPlaceSlot
+import com.offlinemaps.core.model.SavedRoute
+import com.offlinemaps.core.model.SearchHistoryEntry
 import com.offlinemaps.core.model.Waypoint
 import com.offlinemaps.core.sync.SyncConnectionState
 import com.offlinemaps.core.sync.SyncPacket
 import com.offlinemaps.data.location.LocationTrackingService
+import com.offlinemaps.phone.gpx.GpxSharer
 import com.offlinemaps.phone.map.AreaDownloadEvent
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
+import com.offlinemaps.phone.nav.VoiceNavigator
 import com.offlinemaps.phone.places.MapPlace
 import com.offlinemaps.phone.places.NominatimPlaceSearcher
+import com.offlinemaps.phone.places.PlaceFilterGroup
 import com.offlinemaps.phone.traffic.TrafficConfig
 import com.offlinemaps.phone.traffic.TrafficPreferences
 import com.offlinemaps.phone.traffic.TrafficProviderMode
@@ -69,14 +83,29 @@ data class MapUiState(
     val selectedPlace: MapPlace? = null,
     val visibleMapPlaces: List<MapPlace> = emptyList(),
     val onlineSearchResults: List<MapPlace> = emptyList(),
+    val offlineSearchResults: List<MapPlace> = emptyList(),
+    val searchHistory: List<SearchHistoryEntry> = emptyList(),
     val isSearchingOnline: Boolean = false,
     val previewRoute: OfflineRoute? = null,
+    val cachedRoutes: List<SavedRoute> = emptyList(),
     val selectedRoutingProfile: RoutingProfile = RoutingProfile.CAR,
     val isNavigatingRoute: Boolean = false,
+    val isNightMap: Boolean = false,
+    val isVoiceMuted: Boolean = false,
+    val isRulerMode: Boolean = false,
+    val rulerPoints: List<GeoPoint> = emptyList(),
+    val homeSlot: CachedPlace? = null,
+    val workSlot: CachedPlace? = null,
+    val parkingSlot: CachedPlace? = null,
+    val speedCameraAlert: SpeedCameraAlert? = null,
+    val speedKmh: Int = 0,
     val lastGpxMessage: String? = null,
     val followUser: Boolean = true,
     val recenterTrigger: Int = 0
-)
+) {
+    val rulerDistanceMeters: Double
+        get() = RulerCalculator.totalDistanceMeters(rulerPoints)
+}
 
 @HiltViewModel
 class MapViewModel @Inject constructor(
@@ -85,7 +114,10 @@ class MapViewModel @Inject constructor(
     private val trackRecorder: TrackRecorder,
     private val mapRepository: OfflineMapRepository,
     private val offlineRouter: OfflineRouter,
+    private val routeCache: RouteCacheRepository,
+    private val placeIndex: OfflinePlaceIndexRepository,
     private val placeSearcher: NominatimPlaceSearcher,
+    private val voiceNavigator: VoiceNavigator,
     private val areaDownloader: MapLibreAreaDownloader,
     private val trafficPreferences: TrafficPreferences,
     private val wearSync: WearSyncTransport
@@ -107,6 +139,7 @@ class MapViewModel @Inject constructor(
     private val syncSeq = AtomicLong(1L)
     private var locationJob: Job? = null
     private var trafficRefreshJob: Job? = null
+    private var lastOffRouteRerouteMs: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -146,6 +179,53 @@ class MapViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
+            routeCache.observeCachedRoutes().collect { list ->
+                _uiState.update { it.copy(cachedRoutes = list) }
+            }
+        }
+        viewModelScope.launch {
+            // Restore active cached route automatically on launch (works 100% offline!).
+            routeCache.observeActiveRoute().collect { active ->
+                if (active != null && _uiState.value.previewRoute == null) {
+                    _uiState.update {
+                        it.copy(
+                            previewRoute = active.route,
+                            selectedRoutingProfile = active.profile,
+                            selectedPlace = MapPlace(
+                                id = "cached_${active.id}",
+                                name = active.destinationName,
+                                categoryKey = "poi",
+                                categoryLabelRu = "Кэшированный маршрут",
+                                filterGroup = PlaceFilterGroup.SAVED,
+                                point = active.destination,
+                                isSavedWaypoint = true
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            placeIndex.observeSearchHistory().collect { history ->
+                _uiState.update { it.copy(searchHistory = history) }
+            }
+        }
+        viewModelScope.launch {
+            placeIndex.observeSlot(SavedPlaceSlot.HOME).collect { home ->
+                _uiState.update { it.copy(homeSlot = home) }
+            }
+        }
+        viewModelScope.launch {
+            placeIndex.observeSlot(SavedPlaceSlot.WORK).collect { work ->
+                _uiState.update { it.copy(workSlot = work) }
+            }
+        }
+        viewModelScope.launch {
+            placeIndex.observeSlot(SavedPlaceSlot.PARKING).collect { parking ->
+                _uiState.update { it.copy(parkingSlot = parking) }
+            }
+        }
+        viewModelScope.launch {
             wearSync.connectionState.collect { syncState ->
                 _uiState.update { it.copy(wearSyncState = syncState) }
             }
@@ -182,6 +262,108 @@ class MapViewModel @Inject constructor(
         }
     }
 
+    fun toggleNightMap() {
+        _uiState.update {
+            it.copy(
+                isNightMap = !it.isNightMap,
+                lastGpxMessage = if (!it.isNightMap) "Ночной режим карты" else "Дневной режим карты"
+            )
+        }
+    }
+
+    fun toggleVoiceMute() {
+        val muted = voiceNavigator.toggleMute()
+        _uiState.update {
+            it.copy(
+                isVoiceMuted = muted,
+                lastGpxMessage = if (muted) "Голосовые подсказки выключены" else "Голосовые подсказки включены"
+            )
+        }
+    }
+
+    fun toggleRulerMode() {
+        _uiState.update {
+            val next = !it.isRulerMode
+            it.copy(
+                isRulerMode = next,
+                rulerPoints = if (next) it.rulerPoints else emptyList(),
+                lastGpxMessage = if (next) "Линейка: нажимайте точки на карте" else null
+            )
+        }
+    }
+
+    fun addRulerPoint(point: GeoPoint) {
+        _uiState.update { it.copy(rulerPoints = it.rulerPoints + point) }
+    }
+
+    fun undoRulerPoint() {
+        _uiState.update { it.copy(rulerPoints = it.rulerPoints.dropLast(1)) }
+    }
+
+    fun clearRuler() {
+        _uiState.update { it.copy(rulerPoints = emptyList()) }
+    }
+
+    fun saveSlotAtCurrentOrSelected(slot: SavedPlaceSlot) {
+        val target = _uiState.value.selectedPlace?.point ?: _uiState.value.currentLocation?.point
+        if (target == null) {
+            _uiState.update { it.copy(lastGpxMessage = "Нет координат для сохранения") }
+            return
+        }
+        val name = when (slot) {
+            SavedPlaceSlot.HOME -> _uiState.value.selectedPlace?.name ?: "Дом"
+            SavedPlaceSlot.WORK -> _uiState.value.selectedPlace?.name ?: "Работа"
+            SavedPlaceSlot.PARKING -> "Моя парковка"
+        }
+        viewModelScope.launch {
+            placeIndex.saveSlot(slot, name, target)
+            val msg = when (slot) {
+                SavedPlaceSlot.HOME -> "«Дом» сохранён"
+                SavedPlaceSlot.WORK -> "«Работа» сохранена"
+                SavedPlaceSlot.PARKING -> "Место парковки сохранено"
+            }
+            _uiState.update { it.copy(lastGpxMessage = msg) }
+        }
+    }
+
+    fun navigateToSlot(slot: SavedPlaceSlot) {
+        val saved = when (slot) {
+            SavedPlaceSlot.HOME -> _uiState.value.homeSlot
+            SavedPlaceSlot.WORK -> _uiState.value.workSlot
+            SavedPlaceSlot.PARKING -> _uiState.value.parkingSlot
+        }
+        if (saved == null) {
+            _uiState.update { it.copy(lastGpxMessage = "Сначала сохраните это место") }
+            return
+        }
+        val place = MapPlace(
+            id = saved.id,
+            name = saved.name,
+            categoryKey = saved.categoryKey,
+            categoryLabelRu = saved.categoryLabelRu,
+            filterGroup = PlaceFilterGroup.SAVED,
+            point = saved.point,
+            subtitle = saved.subtitle,
+            isSavedWaypoint = true
+        )
+        selectPlace(place)
+        buildOfflineRouteTo(place)
+    }
+
+    fun addSpeedCameraHere(fallbackPoint: GeoPoint?) {
+        val point = _uiState.value.currentLocation?.point ?: fallbackPoint ?: return
+        viewModelScope.launch {
+            trackRecorder.addWaypoint(
+                name = "Камера скорости",
+                description = "Офлайн-предупреждение",
+                point = point,
+                category = "speed_camera"
+            ).onSuccess {
+                _uiState.update { it.copy(lastGpxMessage = "Камера скорости добавлена") }
+            }
+        }
+    }
+
     fun toggleTraffic() {
         val current = _uiState.value.trafficConfig
         val updated = current.copy(isEnabled = !current.isEnabled)
@@ -195,7 +377,7 @@ class MapViewModel @Inject constructor(
                 lastGpxMessage = when {
                     !updated.isEnabled -> "Слой пробок выключен"
                     tileUrl != null -> "Онлайн-пробки включены"
-                    else -> "Пробки: локальные отметки (для онлайн-слоя укажите ключ/URL в настройках)"
+                    else -> "Пробки: офлайн-режим (настройте ключ TomTom/XYZ для живых линий)"
                 }
             )
         }
@@ -220,11 +402,7 @@ class MapViewModel @Inject constructor(
                 trafficConfig = updated,
                 trafficTileUrl = tileUrl,
                 trafficRefreshToken = it.trafficRefreshToken + 1,
-                lastGpxMessage = if (tileUrl != null) {
-                    "Источник пробок обновлён"
-                } else {
-                    "Режим локальных отметок пробок"
-                }
+                lastGpxMessage = if (tileUrl != null) "Источник пробок обновлён" else "Режим локальных отметок"
             )
         }
         syncTrafficRefreshLoop()
@@ -283,9 +461,62 @@ class MapViewModel @Inject constructor(
                     }
                 }
                 .collect { fix ->
-                    _uiState.update { it.copy(currentLocation = fix) }
+                    val speedKmh = ((fix.speedMps ?: 0f) * 3.6f).roundToInt().coerceAtLeast(0)
+                    val cameraAlert = SpeedCameraAlertDetector.findNearestAlert(
+                        currentPoint = fix.point,
+                        waypoints = _uiState.value.waypoints
+                    )
+                    if (cameraAlert != null && _uiState.value.isNavigatingRoute) {
+                        voiceNavigator.speak("Впереди камера скорости через ${cameraAlert.distanceMeters.roundToInt()} метров")
+                    }
+                    _uiState.update {
+                        it.copy(
+                            currentLocation = fix,
+                            speedKmh = speedKmh,
+                            speedCameraAlert = cameraAlert
+                        )
+                    }
+                    handleNavigationTick(fix, speedKmh)
                     pushFixToWatchIfConnected(fix)
                 }
+        }
+    }
+
+    private suspend fun handleNavigationTick(fix: LocationFix, speedKmh: Int) {
+        val state = _uiState.value
+        val route = state.previewRoute ?: return
+        if (!state.isNavigatingRoute) return
+
+        val nextStep = route.steps.firstOrNull()
+        val distToTurn = nextStep?.let { GeoMath.distanceMeters(fix.point, it.location).roundToInt() } ?: 0
+
+        if (state.wearSyncState == SyncConnectionState.CONNECTED_BLUETOOTH && nextStep != null) {
+            wearSync.sendPacket(
+                SyncPacket.NavigationTurnPacket(
+                    sequenceId = syncSeq.incrementAndGet(),
+                    timestampMs = fix.timestampMs,
+                    instruction = nextStep.instruction,
+                    distanceToTurnMeters = distToTurn,
+                    totalRemainingMeters = route.totalDistanceMeters.roundToInt(),
+                    etaMinutes = (route.estimatedDurationSeconds / 60L).toInt().coerceAtLeast(1),
+                    maneuverDirection = "straight",
+                    speedKmh = speedKmh,
+                    shouldVibrate = distToTurn in 1..150
+                )
+            )
+        }
+
+        // Auto-reroute when deviating > 45 m from a real road route.
+        val now = System.currentTimeMillis()
+        if (!route.isFallbackStraightLine &&
+            now - lastOffRouteRerouteMs > REROUTE_COOLDOWN_MS &&
+            OffRouteDetector.isOffRoute(fix.point, route.geometry, thresholdMeters = 45.0)
+        ) {
+            lastOffRouteRerouteMs = now
+            state.selectedPlace?.let { dest ->
+                voiceNavigator.speak("Вы сошли с маршрута. Перестраиваю.", force = true)
+                buildOfflineRouteTo(dest, state.selectedRoutingProfile)
+            }
         }
     }
 
@@ -335,6 +566,28 @@ class MapViewModel @Inject constructor(
         }
     }
 
+    fun shareActiveOrLatestTrackGpx() {
+        viewModelScope.launch {
+            val activeId = (_uiState.value.recordingState as? RecordingState.Recording)?.trackId
+            val targetId = activeId
+            if (targetId == null) {
+                _uiState.update { it.copy(lastGpxMessage = "Во время записи нажмите ещё раз для экспорта GPX") }
+                return@launch
+            }
+            trackRecorder.exportTrackToGpx(targetId)
+                .onSuccess { xml ->
+                    val name = (_uiState.value.recordingState as? RecordingState.Recording)?.trackName ?: "track"
+                    GpxSharer.shareGpx(context, name, xml)
+                        .onFailure { err ->
+                            _uiState.update { it.copy(lastGpxMessage = "Ошибка шаринга: ${err.message}") }
+                        }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(lastGpxMessage = "Ошибка экспорта: ${err.message}") }
+                }
+        }
+    }
+
     fun addWaypointAtCurrentLocation() {
         val fix = _uiState.value.currentLocation ?: return
         viewModelScope.launch {
@@ -347,23 +600,6 @@ class MapViewModel @Inject constructor(
                 _uiState.update { state -> state.copy(lastGpxMessage = "Путевая точка #$num сохранена") }
                 wearSync.sendNearbyPois(_uiState.value.waypoints, fix.point, radiusMeters = 5_000.0)
             }
-        }
-    }
-
-    fun exportLastTrackToGpx() {
-        viewModelScope.launch {
-            val activeId = (_uiState.value.recordingState as? RecordingState.Recording)?.trackId
-            if (activeId == null) {
-                _uiState.update { it.copy(lastGpxMessage = "Сначала начните запись трека") }
-                return@launch
-            }
-            trackRecorder.exportTrackToGpx(activeId)
-                .onSuccess { xml ->
-                    _uiState.update { it.copy(lastGpxMessage = "GPX готов (${xml.length} байт)") }
-                }
-                .onFailure { err ->
-                    _uiState.update { it.copy(lastGpxMessage = "Ошибка экспорта: ${err.message}") }
-                }
         }
     }
 
@@ -399,10 +635,11 @@ class MapViewModel @Inject constructor(
     }
 
     fun selectPlace(place: MapPlace) {
-        _uiState.update { it.copy(selectedPlace = place, previewRoute = null) }
+        _uiState.update { it.copy(selectedPlace = place) }
     }
 
     fun clearSelectedPlace() {
+        viewModelScope.launch { routeCache.clearActiveRoute() }
         _uiState.update {
             it.copy(
                 selectedPlace = null,
@@ -414,21 +651,64 @@ class MapViewModel @Inject constructor(
 
     fun updateVisibleMapPlaces(places: List<MapPlace>) {
         _uiState.update { it.copy(visibleMapPlaces = places, onlineSearchResults = emptyList()) }
+        // Index visible vector places into Room for future offline search!
+        viewModelScope.launch {
+            placeIndex.indexPlaces(
+                places.map {
+                    CachedPlace(
+                        id = it.id,
+                        name = it.name,
+                        categoryKey = it.categoryKey,
+                        categoryLabelRu = it.categoryLabelRu,
+                        point = it.point,
+                        subtitle = it.subtitle
+                    )
+                }
+            )
+        }
     }
 
-    fun searchPlacesOnline(query: String, bounds: BoundingBox?) {
-        if (query.trim().length < 2) {
-            _uiState.update { it.copy(onlineSearchResults = emptyList(), isSearchingOnline = false) }
+    fun searchPlacesHybrid(query: String, bounds: BoundingBox?) {
+        val clean = query.trim()
+        if (clean.length < 2) {
+            _uiState.update { it.copy(onlineSearchResults = emptyList(), offlineSearchResults = emptyList(), isSearchingOnline = false) }
             return
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(isSearchingOnline = true) }
-            val results = placeSearcher.search(query, bounds)
+            placeIndex.recordSearchQuery(clean)
+            val offlineHits = placeIndex.searchOffline(clean).map {
+                MapPlace(
+                    id = it.id,
+                    name = it.name,
+                    categoryKey = it.categoryKey,
+                    categoryLabelRu = it.categoryLabelRu,
+                    filterGroup = if (it.slot != null) PlaceFilterGroup.SAVED else PlaceFilterGroup.ALL,
+                    point = it.point,
+                    subtitle = it.subtitle,
+                    isSavedWaypoint = it.slot != null
+                )
+            }
+            _uiState.update { it.copy(offlineSearchResults = offlineHits, isSearchingOnline = true) }
+            val onlineHits = placeSearcher.search(clean, bounds)
+            if (onlineHits.isNotEmpty()) {
+                placeIndex.indexPlaces(
+                    onlineHits.map {
+                        CachedPlace(
+                            id = it.id,
+                            name = it.name,
+                            categoryKey = it.categoryKey,
+                            categoryLabelRu = it.categoryLabelRu,
+                            point = it.point,
+                            subtitle = it.subtitle
+                        )
+                    }
+                )
+            }
             _uiState.update {
                 it.copy(
-                    onlineSearchResults = results,
+                    onlineSearchResults = onlineHits,
                     isSearchingOnline = false,
-                    lastGpxMessage = if (results.isEmpty()) "Онлайн-поиск ничего не вернул (проверьте сеть)" else null
+                    lastGpxMessage = if (offlineHits.isEmpty() && onlineHits.isEmpty()) "Ничего не найдено" else null
                 )
             }
         }
@@ -471,7 +751,14 @@ class MapViewModel @Inject constructor(
             _uiState.update { it.copy(selectedRoutingProfile = profile, selectedPlace = place) }
             offlineRouter.calculateRoute(origin, place.point, profile)
                 .onSuccess { route ->
-                    val modeLabel = if (route.isFallbackStraightLine) "офлайн по прямой" else "по дорогам"
+                    routeCache.saveRoute(
+                        destinationName = place.name,
+                        origin = origin,
+                        destination = place.point,
+                        route = route,
+                        markActive = true
+                    )
+                    val modeLabel = if (route.isFallbackStraightLine) "офлайн по прямой" else "сохранён офлайн"
                     _uiState.update {
                         it.copy(
                             selectedPlace = place,
@@ -493,17 +780,21 @@ class MapViewModel @Inject constructor(
     }
 
     fun startRouteNavigation() {
+        val firstInstruction = _uiState.value.previewRoute?.steps?.firstOrNull()?.instruction
+            ?: "Маршрут построен. Начинаем движение."
+        voiceNavigator.speak(firstInstruction, force = true)
         _uiState.update {
             it.copy(
                 isNavigatingRoute = true,
                 followUser = true,
                 recenterTrigger = it.recenterTrigger + 1,
-                lastGpxMessage = "Навигация запущена"
+                lastGpxMessage = "Навигация запущена (3D + голос)"
             )
         }
     }
 
     fun stopRouteNavigation() {
+        viewModelScope.launch { routeCache.clearActiveRoute() }
         _uiState.update { it.copy(isNavigatingRoute = false, previewRoute = null) }
     }
 
@@ -558,11 +849,13 @@ class MapViewModel @Inject constructor(
     override fun onCleared() {
         locationJob?.cancel()
         trafficRefreshJob?.cancel()
+        voiceNavigator.release()
         sensorManager.unregisterListener(this)
         super.onCleared()
     }
 
     companion object {
         private const val TRAFFIC_REFRESH_INTERVAL_MS = 120_000L
+        private const val REROUTE_COOLDOWN_MS = 25_000L
     }
 }

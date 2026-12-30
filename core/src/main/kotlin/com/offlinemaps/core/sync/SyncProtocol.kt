@@ -15,6 +15,7 @@ object SyncPaths {
     const val PATH_TRACK_CHUNK = "/offlinemaps/v1/track_chunk"
     const val PATH_NEARBY_POIS = "/offlinemaps/v1/nearby_pois"
     const val PATH_MICRO_TILE = "/offlinemaps/v1/micro_tile"
+    const val PATH_NAV_TURN = "/offlinemaps/v1/nav_turn"
     const val PATH_CONTROL = "/offlinemaps/v1/control"
     const val PATH_ACK = "/offlinemaps/v1/ack"
     const val CAPABILITY_PHONE = "offlinemaps_phone"
@@ -111,6 +112,22 @@ sealed interface SyncPacket {
         }
     }
 
+    /**
+     * Turn-by-turn navigation update sent from phone to Wear OS watch with optional haptic trigger.
+     */
+    @Serializable
+    data class NavigationTurnPacket(
+        override val sequenceId: Long,
+        override val timestampMs: Long,
+        val instruction: String,
+        val distanceToTurnMeters: Int,
+        val totalRemainingMeters: Int,
+        val etaMinutes: Int,
+        val maneuverDirection: String,
+        val speedKmh: Int = 0,
+        val shouldVibrate: Boolean = false
+    ) : SyncPacket
+
     @Serializable
     data class AckPacket(
         override val sequenceId: Long,
@@ -140,6 +157,7 @@ object SyncCodec {
         is SyncPacket.CompressedTrackChunkPacket -> SyncPaths.PATH_TRACK_CHUNK
         is SyncPacket.NearbyPoisPacket -> SyncPaths.PATH_NEARBY_POIS
         is SyncPacket.MicroTilePacket -> SyncPaths.PATH_MICRO_TILE
+        is SyncPacket.NavigationTurnPacket -> SyncPaths.PATH_NAV_TURN
         is SyncPacket.ControlCommandPacket -> SyncPaths.PATH_CONTROL
         is SyncPacket.AckPacket -> SyncPaths.PATH_ACK
     }

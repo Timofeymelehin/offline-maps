@@ -9,9 +9,12 @@ import androidx.room.RoomDatabase
         TrackPointEntity::class,
         WaypointEntity::class,
         OfflineRegionEntity::class,
-        LastLocationEntity::class
+        LastLocationEntity::class,
+        CachedRouteEntity::class,
+        CachedPlaceEntity::class,
+        SearchHistoryEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class OfflineMapsDatabase : RoomDatabase() {
@@ -19,6 +22,9 @@ abstract class OfflineMapsDatabase : RoomDatabase() {
     abstract fun waypointDao(): WaypointDao
     abstract fun offlineRegionDao(): OfflineRegionDao
     abstract fun lastLocationDao(): LastLocationDao
+    abstract fun cachedRouteDao(): CachedRouteDao
+    abstract fun cachedPlaceDao(): CachedPlaceDao
+    abstract fun searchHistoryDao(): SearchHistoryDao
 
     companion object {
         const val DB_NAME = "offline_maps.db"

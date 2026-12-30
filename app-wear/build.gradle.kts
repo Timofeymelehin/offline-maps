@@ -37,8 +37,8 @@ android {
         applicationId = "com.offlinemaps.phone" // Same appId enables local Wearable Data Layer pairing
         minSdk = 30
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 9
+        versionName = "1.0.8"
     }
 
     signingConfigs {

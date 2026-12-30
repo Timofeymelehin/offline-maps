@@ -100,3 +100,43 @@ data class LastLocationEntity(
         const val SINGLETON_ID = 1
     }
 }
+
+@Entity(
+    tableName = "cached_routes",
+    indices = [Index("isActive"), Index("profile")]
+)
+data class CachedRouteEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val destinationName: String,
+    val originLat: Double,
+    val originLon: Double,
+    val destLat: Double,
+    val destLon: Double,
+    val profile: String,
+    val routeJson: String,
+    val isActive: Boolean = false,
+    val createdAtMs: Long
+)
+
+@Entity(
+    tableName = "cached_places",
+    indices = [Index("nameLower"), Index("slot")]
+)
+data class CachedPlaceEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val nameLower: String,
+    val categoryKey: String,
+    val categoryLabelRu: String,
+    val latitude: Double,
+    val longitude: Double,
+    val subtitle: String?,
+    val slot: String?,
+    val updatedAtMs: Long
+)
+
+@Entity(tableName = "search_history")
+data class SearchHistoryEntity(
+    @PrimaryKey val query: String,
+    val timestampMs: Long
+)

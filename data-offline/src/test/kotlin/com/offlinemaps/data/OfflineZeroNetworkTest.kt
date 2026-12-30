@@ -1,8 +1,11 @@
 package com.offlinemaps.data
 
+import com.offlinemaps.core.contract.RouteCacheRepository
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.LocationFix
+import com.offlinemaps.core.model.OfflineRoute
 import com.offlinemaps.core.model.RoutingProfile
+import com.offlinemaps.core.model.SavedRoute
 import com.offlinemaps.data.db.OfflineRegionDao
 import com.offlinemaps.data.db.OfflineRegionEntity
 import com.offlinemaps.data.db.TrackDao
@@ -153,6 +156,53 @@ class OfflineZeroNetworkTest {
         assertEquals(3, parsed.steps.size)
         assertEquals(1250.5, parsed.totalDistanceMeters, 0.1)
         assertEquals("Поверните налево на ул. Минина", parsed.steps[1].instruction)
+    }
+
+    @Test
+    fun offlineRouterUsesCachedRouteWhenOffline() = runTest {
+        val origin = GeoPoint(56.3269, 44.0059)
+        val dest = GeoPoint(56.3369, 44.0159)
+        val cachedRoadRoute = OfflineRoute(
+            geometry = listOf(origin, GeoPoint(56.3310, 44.0100), dest),
+            totalDistanceMeters = 1_450.0,
+            estimatedDurationSeconds = 180L,
+            profile = RoutingProfile.CAR,
+            isFallbackStraightLine = false
+        )
+        val cache = FakeRouteCacheRepository().apply {
+            saveRoute("Кремль", origin, dest, cachedRoadRoute, markActive = true)
+        }
+        val router = LocalOfflineRouter(FakeEmptyRegionDao(), offlineOnly = true, routeCache = cache)
+        val result = router.calculateRoute(origin, dest, RoutingProfile.CAR).getOrThrow()
+        assertFalse("Expected cached road route, got fallback straight line", result.isFallbackStraightLine)
+        assertEquals(3, result.geometry.size)
+        assertEquals(1_450.0, result.totalDistanceMeters, 0.1)
+    }
+
+    private class FakeRouteCacheRepository : RouteCacheRepository {
+        private val items = MutableStateFlow<List<SavedRoute>>(emptyList())
+        override fun observeActiveRoute(): Flow<SavedRoute?> = items.map { l -> l.firstOrNull { it.isActive } }
+        override fun observeCachedRoutes(): Flow<List<SavedRoute>> = items
+        override suspend fun saveRoute(
+            destinationName: String,
+            origin: GeoPoint,
+            destination: GeoPoint,
+            route: OfflineRoute,
+            markActive: Boolean
+        ): Long {
+            val id = items.value.size + 1L
+            val saved = SavedRoute(id, destinationName, origin, destination, route.profile, route, markActive, 0L)
+            items.value = items.value + saved
+            return id
+        }
+        override suspend fun findCachedRoute(
+            origin: GeoPoint,
+            destination: GeoPoint,
+            profile: RoutingProfile,
+            maxEndpointDeltaMeters: Double
+        ): SavedRoute? = items.value.firstOrNull { it.profile == profile }
+        override suspend fun clearActiveRoute() { items.value = emptyList() }
+        override suspend fun deleteRoute(id: Long) { items.value = items.value.filterNot { it.id == id } }
     }
 
     private class FakeTrackDao : TrackDao {

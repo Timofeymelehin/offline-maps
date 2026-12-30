@@ -1,5 +1,10 @@
 package com.offlinemaps.wear.coordinator
 
+import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import com.offlinemaps.core.contract.LocationProvider
 import com.offlinemaps.core.contract.TrackRecorder
 import com.offlinemaps.core.contract.WearSyncTransport
@@ -9,6 +14,7 @@ import com.offlinemaps.core.model.PowerProfile
 import com.offlinemaps.core.model.Waypoint
 import com.offlinemaps.core.sync.SyncConnectionState
 import com.offlinemaps.core.sync.SyncPacket
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,10 +38,12 @@ enum class WearMode {
 
 /**
  * Orchestrates seamless dual-mode operation between Companion (Bluetooth) and Autonomous (Watch GPS).
- * Automatically fails over to watch GNSS if Bluetooth packets stop arriving for > 15 seconds.
+ * Automatically fails over to watch GNSS if Bluetooth packets stop arriving for > 15 seconds,
+ * and delivers turn-by-turn navigation prompts with haptic vibration.
  */
 @Singleton
 class WearNavigationCoordinator @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val locationProvider: LocationProvider,
     private val trackRecorder: TrackRecorder,
     private val wearSync: WearSyncTransport
@@ -50,6 +58,9 @@ class WearNavigationCoordinator @Inject constructor(
 
     private val _nearbyPois = MutableStateFlow<List<Waypoint>>(emptyList())
     val nearbyPois: StateFlow<List<Waypoint>> = _nearbyPois.asStateFlow()
+
+    private val _activeTurn = MutableStateFlow<SyncPacket.NavigationTurnPacket?>(null)
+    val activeTurn: StateFlow<SyncPacket.NavigationTurnPacket?> = _activeTurn.asStateFlow()
 
     private var watchGpsJob: Job? = null
     private var lastPhonePacketAtMs: Long = 0L
@@ -90,6 +101,10 @@ class WearNavigationCoordinator @Inject constructor(
                     is SyncPacket.NearbyPoisPacket -> {
                         _nearbyPois.value = packet.pois
                     }
+                    is SyncPacket.NavigationTurnPacket -> {
+                        _activeTurn.value = packet
+                        if (packet.shouldVibrate) triggerTurnVibration()
+                    }
                     else -> Unit
                 }
             }
@@ -111,7 +126,6 @@ class WearNavigationCoordinator @Inject constructor(
         _mode.value = target
         when (target) {
             WearMode.COMPANION -> {
-                // Turn off watch GPS listener to dramatically extend Wear OS battery life.
                 watchGpsJob?.cancel()
                 watchGpsJob = null
             }
@@ -124,6 +138,21 @@ class WearNavigationCoordinator @Inject constructor(
                         trackRecorder.ingestLocationFix(fix)
                     }
                 }
+            }
+        }
+    }
+
+    @Suppress("MissingPermission")
+    private fun triggerTurnVibration() {
+        runCatching {
+            val pattern = longArrayOf(0L, 120L, 80L, 120L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator.vibrate(VibrationEffect.createWaveform(pattern, -1))
+            } else {
+                @Suppress("DEPRECATION")
+                val v = context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                v.vibrate(VibrationEffect.createWaveform(pattern, -1))
             }
         }
     }

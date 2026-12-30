@@ -1,6 +1,7 @@
 package com.offlinemaps.core.contract
 
 import com.offlinemaps.core.model.BoundingBox
+import com.offlinemaps.core.model.CachedPlace
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.GnssStatusInfo
 import com.offlinemaps.core.model.LocationFix
@@ -8,6 +9,9 @@ import com.offlinemaps.core.model.OfflineRegion
 import com.offlinemaps.core.model.OfflineRoute
 import com.offlinemaps.core.model.PowerProfile
 import com.offlinemaps.core.model.RoutingProfile
+import com.offlinemaps.core.model.SavedPlaceSlot
+import com.offlinemaps.core.model.SavedRoute
+import com.offlinemaps.core.model.SearchHistoryEntry
 import com.offlinemaps.core.model.Track
 import com.offlinemaps.core.model.Waypoint
 import com.offlinemaps.core.sync.SyncConnectionState
@@ -120,6 +124,43 @@ interface OfflineRouter {
     ): Result<OfflineRoute>
 
     suspend fun isRoutingGraphAvailable(regionId: String): Boolean
+}
+
+/**
+ * Persists built routes in local SQLite/Room so routes built online work 100% offline later.
+ */
+interface RouteCacheRepository {
+    fun observeActiveRoute(): Flow<SavedRoute?>
+    fun observeCachedRoutes(): Flow<List<SavedRoute>>
+    suspend fun saveRoute(
+        destinationName: String,
+        origin: GeoPoint,
+        destination: GeoPoint,
+        route: OfflineRoute,
+        markActive: Boolean = true
+    ): Long
+    suspend fun findCachedRoute(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        profile: RoutingProfile,
+        maxEndpointDeltaMeters: Double = 250.0
+    ): SavedRoute?
+    suspend fun clearActiveRoute()
+    suspend fun deleteRoute(id: Long)
+}
+
+/**
+ * Local offline index for POIs, search history, and quick-access Home/Work/Parking slots.
+ */
+interface OfflinePlaceIndexRepository {
+    suspend fun indexPlaces(places: List<CachedPlace>)
+    suspend fun searchOffline(query: String, limit: Int = 30): List<CachedPlace>
+    fun observeSearchHistory(): Flow<List<SearchHistoryEntry>>
+    suspend fun recordSearchQuery(query: String)
+    suspend fun saveSlot(slot: SavedPlaceSlot, name: String, point: GeoPoint, subtitle: String? = null)
+    fun observeSlot(slot: SavedPlaceSlot): Flow<CachedPlace?>
+    suspend fun getSlot(slot: SavedPlaceSlot): CachedPlace?
+    suspend fun clearSlot(slot: SavedPlaceSlot)
 }
 
 /**

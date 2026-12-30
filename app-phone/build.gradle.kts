@@ -38,8 +38,8 @@ android {
         applicationId = "com.offlinemaps.phone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 9
+        versionName = "1.0.8"
     }
 
     signingConfigs {
@@ -104,6 +104,10 @@ dependencies {
 
     // Offline vector maps via MapLibre Native (no proprietary online tile key required)
     implementation(libs.maplibre.android)
+
+    // Android Auto navigation templates
+    implementation(libs.androidx.car.app)
+    implementation(libs.androidx.car.app.projected)
 
     testImplementation(libs.junit)
     debugImplementation(libs.androidx.compose.ui.tooling)

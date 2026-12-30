@@ -87,3 +87,58 @@ interface LastLocationDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveLastLocation(location: LastLocationEntity)
 }
+
+@Dao
+interface CachedRouteDao {
+    @Insert
+    suspend fun insert(entity: CachedRouteEntity): Long
+
+    @Query("UPDATE cached_routes SET isActive = 0")
+    suspend fun clearAllActive()
+
+    @Query("SELECT * FROM cached_routes WHERE isActive = 1 ORDER BY createdAtMs DESC LIMIT 1")
+    fun observeActive(): Flow<CachedRouteEntity?>
+
+    @Query("SELECT * FROM cached_routes ORDER BY createdAtMs DESC LIMIT 30")
+    fun observeAll(): Flow<List<CachedRouteEntity>>
+
+    @Query("SELECT * FROM cached_routes WHERE profile = :profile ORDER BY createdAtMs DESC LIMIT 30")
+    suspend fun getByProfile(profile: String): List<CachedRouteEntity>
+
+    @Query("DELETE FROM cached_routes WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+
+@Dao
+interface CachedPlaceDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(places: List<CachedPlaceEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(place: CachedPlaceEntity)
+
+    @Query(
+        "SELECT * FROM cached_places WHERE nameLower LIKE '%' || :q || '%' " +
+            "OR LOWER(categoryLabelRu) LIKE '%' || :q || '%' " +
+            "ORDER BY CASE WHEN slot IS NOT NULL THEN 0 ELSE 1 END, updatedAtMs DESC LIMIT :limit"
+    )
+    suspend fun search(q: String, limit: Int): List<CachedPlaceEntity>
+
+    @Query("SELECT * FROM cached_places WHERE slot = :slot LIMIT 1")
+    fun observeBySlot(slot: String): Flow<CachedPlaceEntity?>
+
+    @Query("SELECT * FROM cached_places WHERE slot = :slot LIMIT 1")
+    suspend fun getBySlot(slot: String): CachedPlaceEntity?
+
+    @Query("DELETE FROM cached_places WHERE slot = :slot")
+    suspend fun clearSlot(slot: String)
+}
+
+@Dao
+interface SearchHistoryDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: SearchHistoryEntity)
+
+    @Query("SELECT * FROM search_history ORDER BY timestampMs DESC LIMIT 15")
+    fun observeRecent(): Flow<List<SearchHistoryEntity>>
+}
