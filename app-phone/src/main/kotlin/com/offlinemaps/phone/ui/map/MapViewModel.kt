@@ -1,10 +1,13 @@
 package com.offlinemaps.phone.ui.map
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.offlinemaps.core.contract.InstallProgress
@@ -27,9 +30,11 @@ import com.offlinemaps.data.location.LocationTrackingService
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
@@ -48,7 +53,8 @@ data class MapUiState(
     val wearSyncState: SyncConnectionState = SyncConnectionState.DISCONNECTED,
     val areaDownloadProgress: InstallProgress? = null,
     val lastGpxMessage: String? = null,
-    val followUser: Boolean = true
+    val followUser: Boolean = true,
+    val recenterTrigger: Int = 0
 )
 
 @HiltViewModel
@@ -69,6 +75,7 @@ class MapViewModel @Inject constructor(
     private val rotationMatrix = FloatArray(9)
     private val orientationAngles = FloatArray(3)
     private val syncSeq = AtomicLong(1L)
+    private var locationJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -119,15 +126,42 @@ class MapViewModel @Inject constructor(
                 }
             }
         }
-        viewModelScope.launch {
-            locationProvider.locationUpdates().collect { fix ->
-                _uiState.update { it.copy(currentLocation = fix) }
-                pushFixToWatchIfConnected(fix)
-            }
-        }
+
+        restartLocationUpdates()
 
         rotationSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
+    }
+
+    fun hasLocationPermission(): Boolean {
+        val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
+        val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
+        return fine == PackageManager.PERMISSION_GRANTED || coarse == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun restartLocationUpdates() {
+        if (!hasLocationPermission()) {
+            _uiState.update { it.copy(lastGpxMessage = "Разрешите доступ к геолокации в настройках") }
+            return
+        }
+        locationJob?.cancel()
+        locationJob = viewModelScope.launch {
+            locationProvider.getLastKnownLocation()?.let { cached ->
+                _uiState.update { state ->
+                    if (state.currentLocation == null) state.copy(currentLocation = cached) else state
+                }
+            }
+            locationProvider.locationUpdates()
+                .catch { err ->
+                    _uiState.update {
+                        it.copy(lastGpxMessage = "Ошибка GNSS: ${err.message ?: "нет разрешения"}")
+                    }
+                }
+                .collect { fix ->
+                    _uiState.update { it.copy(currentLocation = fix) }
+                    pushFixToWatchIfConnected(fix)
+                }
         }
     }
 
@@ -242,8 +276,15 @@ class MapViewModel @Inject constructor(
         locationProvider.updatePowerProfile(next)
     }
 
-    fun toggleFollowUser() {
-        _uiState.update { it.copy(followUser = !it.followUser) }
+    fun requestRecenterOnUser() {
+        if (!hasLocationPermission()) {
+            _uiState.update { it.copy(lastGpxMessage = "Нет разрешения на геолокацию") }
+            return
+        }
+        if (locationJob?.isActive != true) {
+            restartLocationUpdates()
+        }
+        _uiState.update { it.copy(followUser = true, recenterTrigger = it.recenterTrigger + 1) }
     }
 
     fun clearMessage() {
@@ -299,6 +340,7 @@ class MapViewModel @Inject constructor(
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     override fun onCleared() {
+        locationJob?.cancel()
         sensorManager.unregisterListener(this)
         super.onCleared()
     }

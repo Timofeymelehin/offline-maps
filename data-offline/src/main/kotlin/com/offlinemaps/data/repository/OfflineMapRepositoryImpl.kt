@@ -2,6 +2,7 @@ package com.offlinemaps.data.repository
 
 import android.content.Context
 import android.os.StatFs
+import com.offlinemaps.core.catalog.RussianRegionsCatalog
 import com.offlinemaps.core.contract.InstallProgress
 import com.offlinemaps.core.contract.OfflineMapRepository
 import com.offlinemaps.core.model.BoundingBox
@@ -367,34 +368,13 @@ class OfflineMapRepositoryImpl @Inject constructor(
     }
 
     override suspend fun seedDefaultCatalogIfEmpty() = withContext(Dispatchers.IO) {
-        val current = regionDao.observeRegions().first()
-        if (current.isNotEmpty()) return@withContext
-
+        val existingIds = regionDao.observeRegions().first().mapTo(mutableSetOf()) { it.id }
         val now = System.currentTimeMillis()
-        val starter = listOf(
-            OfflineRegionEntity(
-                id = "monaco_sample_pmtiles",
-                name = "Монако (PMTiles тест)",
-                minLat = 43.724,
-                minLon = 7.409,
-                maxLat = 43.752,
-                maxLon = 7.440,
-                sizeBytes = 6L * 1024L * 1024L,
-                downloadedBytes = 0L,
-                minZoom = 0,
-                maxZoom = 14,
-                format = TileFormat.PMTILES.name,
-                status = RegionStatus.AVAILABLE.name,
-                hasRoutingGraph = false,
-                sha256Checksum = null,
-                localPath = null,
-                routingGraphPath = null,
-                downloadUrl = "https://protomaps.github.io/PMTiles/data/monaco.pmtiles",
-                styleUrl = null,
-                updatedAtMs = now
-            )
-        )
-        starter.forEach { regionDao.upsertRegion(it) }
+        RussianRegionsCatalog.regions.forEach { region ->
+            if (region.id !in existingIds) {
+                regionDao.upsertRegion(region.copy(updatedAtMs = now).toEntity())
+            }
+        }
     }
 
     override suspend fun registerOfflineRegion(region: OfflineRegion): Result<Unit> =

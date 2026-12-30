@@ -20,11 +20,13 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -47,7 +49,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.offlinemaps.core.contract.InstallProgress
 import com.offlinemaps.core.model.OfflineRegion
 import com.offlinemaps.core.model.RegionStatus
+import com.offlinemaps.core.model.TileFormat
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun OfflineRegionsScreen(
@@ -63,20 +67,63 @@ fun OfflineRegionsScreen(
         uri?.let(viewModel::importFromUri)
     }
 
+    val filteredRegions = remember(state.regions, state.searchQuery, state.showInstalledOnly) {
+        state.regions.filter { region ->
+            val matchesFilter = !state.showInstalledOnly || region.status == RegionStatus.INSTALLED
+            val q = state.searchQuery.trim()
+            val matchesQuery = q.isEmpty() || region.name.contains(q, ignoreCase = true)
+            matchesFilter && matchesQuery
+        }.sortedWith(
+            compareByDescending<OfflineRegion> { it.status == RegionStatus.INSTALLED }
+                .thenBy { it.name }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp)
     ) {
-        Text("Офлайн-регионы карт", style = MaterialTheme.typography.headlineSmall)
-        Spacer(Modifier.height(4.dp))
+        Text("Офлайн-регионы РФ", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(2.dp))
         Text(
-            text = "Занято в памяти: ${formatMb(state.totalUsedBytes)}",
-            style = MaterialTheme.typography.bodyMedium,
+            text = "Занято в памяти: ${formatMb(state.totalUsedBytes)} • Всего в каталоге: ${state.regions.size}",
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
         Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = state.searchQuery,
+            onValueChange = viewModel::onSearchQueryChanged,
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+            placeholder = { Text("Поиск региона РФ…") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(
+                selected = !state.showInstalledOnly,
+                onClick = { viewModel.onFilterChanged(false) },
+                label = { Text("Все (${state.regions.size})") }
+            )
+            FilterChip(
+                selected = state.showInstalledOnly,
+                onClick = { viewModel.onFilterChanged(true) },
+                label = {
+                    val count = state.regions.count { it.status == RegionStatus.INSTALLED }
+                    Text("Скачанные ($count)")
+                }
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -106,27 +153,27 @@ fun OfflineRegionsScreen(
             )
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
-        if (state.regions.isEmpty()) {
+        if (filteredRegions.isEmpty()) {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Регионы не добавлены", style = MaterialTheme.typography.titleMedium)
+                    Text("Ничего не найдено", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Скачайте область прямо на вкладке «Карта», импортируйте .mbtiles/.pmtiles с телефона или вставьте прямую ссылку.",
+                        text = "Попробуйте другой запрос, скачайте область прямо на карте или импортируйте .mbtiles/.pmtiles.",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(state.regions, key = { it.id }) { region ->
+                items(filteredRegions, key = { it.id }) { region ->
                     RegionRow(
                         region = region,
                         progress = state.activeProgress[region.id],
-                        onInstall = { viewModel.installRegion(region.id) },
-                        onCancel = { viewModel.cancelDownload(region.id) },
+                        onInstall = { viewModel.installRegion(region) },
+                        onCancel = { viewModel.cancelDownload(region) },
                         onVerify = { viewModel.verifyRegion(region.id) },
                         onDelete = { regionToDelete = region }
                     )
@@ -209,8 +256,10 @@ private fun RegionRow(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(region.name, style = MaterialTheme.typography.titleMedium)
+                    val sizePrefix = if (region.status == RegionStatus.INSTALLED) "" else "~"
+                    val formatLabel = if (region.format == TileFormat.MAPLIBRE_OFFLINE) "Вектор" else region.format.name
                     Text(
-                        text = "${region.format.name} • z${region.minZoom}-${region.maxZoom} • ${formatMb(region.sizeBytes)}",
+                        text = "$formatLabel • z${region.minZoom}-${region.maxZoom} • $sizePrefix${formatMb(region.sizeBytes)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -224,13 +273,15 @@ private fun RegionRow(
                     progress = { progress.fraction },
                     modifier = Modifier.fillMaxWidth()
                 )
-                Text(
-                    text = "${progress.phase.name} • ${formatMb(progress.bytesProcessed)} / ${formatMb(progress.totalBytes)}",
-                    style = MaterialTheme.typography.labelSmall
-                )
+                val progressText = if (region.format == TileFormat.MAPLIBRE_OFFLINE) {
+                    "Тайлы: ${(progress.fraction * 100).roundToInt()}% (${progress.bytesProcessed}/${progress.totalBytes})"
+                } else {
+                    "${formatMb(progress.bytesProcessed)} / ${formatMb(progress.totalBytes)}"
+                }
+                Text(text = progressText, style = MaterialTheme.typography.labelSmall)
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (progress != null) {
                     IconButton(onClick = onCancel) {
@@ -246,8 +297,10 @@ private fun RegionRow(
                         Icon(Icons.Default.VerifiedUser, contentDescription = "Проверить")
                     }
                 }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Default.Delete, contentDescription = "Удалить")
+                if (region.status == RegionStatus.INSTALLED || region.status == RegionStatus.CORRUPTED) {
+                    IconButton(onClick = onDelete) {
+                        Icon(Icons.Default.Delete, contentDescription = "Удалить")
+                    }
                 }
             }
         }
@@ -257,9 +310,9 @@ private fun RegionRow(
 @Composable
 private fun StatusChip(status: RegionStatus) {
     val (label, color, icon) = when (status) {
-        RegionStatus.INSTALLED -> Triple("Установлен", Color(0xFF66BB6A), Icons.Default.CheckCircle)
+        RegionStatus.INSTALLED -> Triple("Скачан", Color(0xFF66BB6A), Icons.Default.CheckCircle)
         RegionStatus.DOWNLOADING -> Triple("Загрузка…", Color(0xFFFFB300), Icons.Default.Download)
-        RegionStatus.CORRUPTED -> Triple("Повреждён", Color(0xFFEF5350), Icons.Default.Error)
+        RegionStatus.CORRUPTED -> Triple("Ошибка", Color(0xFFEF5350), Icons.Default.Error)
         RegionStatus.UPDATE_AVAILABLE -> Triple("Обновление", Color(0xFF29B6F6), Icons.Default.Download)
         RegionStatus.AVAILABLE -> Triple("Доступен", Color.Gray, Icons.Default.Download)
     }

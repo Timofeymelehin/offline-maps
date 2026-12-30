@@ -1,6 +1,7 @@
 package com.offlinemaps.phone.map
 
 import android.content.Context
+import com.offlinemaps.core.catalog.RussianRegionsCatalog
 import com.offlinemaps.core.contract.InstallProgress
 import com.offlinemaps.core.contract.OfflineMapRepository
 import com.offlinemaps.core.model.BoundingBox
@@ -19,34 +20,41 @@ import org.maplibre.android.offline.OfflineRegion as MapLibreOfflineRegion
 import org.maplibre.android.offline.OfflineRegionError
 import org.maplibre.android.offline.OfflineRegionStatus
 import org.maplibre.android.offline.OfflineTilePyramidRegionDefinition
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Downloads vector tiles for an arbitrary visible bounding box directly via MapLibre OfflineManager.
- * Uses OpenFreeMap Liberty style (free, open-source, no API key required). Cached tiles render
- * completely offline in airplane mode.
+ * Downloads vector tiles for an arbitrary bounding box (visible area or RF catalog region)
+ * directly via MapLibre OfflineManager using free OpenFreeMap Liberty tiles.
  */
 @Singleton
 class MapLibreAreaDownloader @Inject constructor(
     @ApplicationContext private val context: Context,
     private val mapRepository: OfflineMapRepository
 ) {
-    private val offlineManager: OfflineManager
-        get() = OfflineManager.getInstance(context)
+    private val offlineManager: OfflineManager by lazy {
+        OfflineManager.getInstance(context).apply {
+            setOfflineMapboxTileCountLimit(100_000L)
+        }
+    }
+
+    private val activeRegions = ConcurrentHashMap<String, MapLibreOfflineRegion>()
 
     fun downloadArea(
         regionName: String,
         bounds: BoundingBox,
-        minZoom: Double = 8.0,
-        maxZoom: Double = 14.0,
+        minZoom: Double = 6.0,
+        maxZoom: Double = 12.0,
         pixelRatio: Float = context.resources.displayMetrics.density,
-        styleUrl: String = DEFAULT_STYLE_URL
+        styleUrl: String = DEFAULT_STYLE_URL,
+        existingRegionId: String? = null
     ): Flow<InstallProgress> = callbackFlow {
         val cleanName = regionName.trim().ifBlank { "Область ${System.currentTimeMillis() / 1000}" }
-        val regionId = "ml_" + cleanName.lowercase().replace(Regex("[^a-z0-9_-]"), "_")
-            .trim('_')
-            .ifBlank { (System.currentTimeMillis() / 1000).toString() }
+        val regionId = existingRegionId
+            ?: ("ml_" + cleanName.lowercase().replace(Regex("[^a-z0-9_-]"), "_")
+                .trim('_')
+                .ifBlank { (System.currentTimeMillis() / 1000).toString() })
 
         trySend(InstallProgress(regionId, 0L, 1L, InstallProgress.Phase.PREPARING))
 
@@ -69,12 +77,14 @@ class MapLibreAreaDownloader @Inject constructor(
             metadata,
             object : OfflineManager.CreateOfflineRegionCallback {
                 override fun onCreate(region: MapLibreOfflineRegion) {
+                    activeRegions[regionId] = region
                     region.setObserver(object : MapLibreOfflineRegion.OfflineRegionObserver {
                         override fun onStatusChanged(status: OfflineRegionStatus) {
                             val required = status.requiredResourceCount.coerceAtLeast(1L)
                             val completed = status.completedResourceCount
                             if (status.isComplete) {
                                 region.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
+                                activeRegions.remove(regionId)
                                 launch {
                                     mapRepository.registerOfflineRegion(
                                         OfflineRegion(
@@ -114,6 +124,7 @@ class MapLibreAreaDownloader @Inject constructor(
                         }
 
                         override fun onError(error: OfflineRegionError) {
+                            activeRegions.remove(regionId)
                             trySend(
                                 InstallProgress(
                                     regionId = regionId,
@@ -127,6 +138,7 @@ class MapLibreAreaDownloader @Inject constructor(
                         }
 
                         override fun mapboxTileCountLimitExceeded(limit: Long) {
+                            activeRegions.remove(regionId)
                             trySend(
                                 InstallProgress(
                                     regionId = regionId,
@@ -143,6 +155,7 @@ class MapLibreAreaDownloader @Inject constructor(
                 }
 
                 override fun onError(error: String) {
+                    activeRegions.remove(regionId)
                     trySend(
                         InstallProgress(
                             regionId = regionId,
@@ -157,19 +170,33 @@ class MapLibreAreaDownloader @Inject constructor(
             }
         )
 
-        awaitClose { }
+        awaitClose {
+            activeRegions.remove(regionId)?.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
+        }
+    }
+
+    fun cancelAreaDownload(regionId: String) {
+        activeRegions.remove(regionId)?.let { region ->
+            region.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
+            region.delete(object : MapLibreOfflineRegion.OfflineRegionDeleteCallback {
+                override fun onDelete() = Unit
+                override fun onError(error: String) = Unit
+            })
+        }
     }
 
     fun deleteMapLibreRegion(regionName: String) {
         offlineManager.listOfflineRegions(object : OfflineManager.ListOfflineRegionsCallback {
             override fun onList(offlineRegions: Array<MapLibreOfflineRegion>?) {
-                val match = offlineRegions?.firstOrNull { region ->
+                val matches = offlineRegions?.filter { region ->
                     runCatching { region.metadata.decodeToString() }.getOrNull() == regionName
-                } ?: return
-                match.delete(object : MapLibreOfflineRegion.OfflineRegionDeleteCallback {
-                    override fun onDelete() = Unit
-                    override fun onError(error: String) = Unit
-                })
+                }.orEmpty()
+                matches.forEach { match ->
+                    match.delete(object : MapLibreOfflineRegion.OfflineRegionDeleteCallback {
+                        override fun onDelete() = Unit
+                        override fun onError(error: String) = Unit
+                    })
+                }
             }
 
             override fun onError(error: String) = Unit
@@ -177,6 +204,6 @@ class MapLibreAreaDownloader @Inject constructor(
     }
 
     companion object {
-        const val DEFAULT_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
+        const val DEFAULT_STYLE_URL = RussianRegionsCatalog.DEFAULT_OPEN_STYLE_URL
     }
 }

@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.offlinemaps.core.contract.InstallProgress
 import com.offlinemaps.core.contract.OfflineMapRepository
 import com.offlinemaps.core.model.OfflineRegion
+import com.offlinemaps.core.model.RegionStatus
 import com.offlinemaps.core.model.TileFormat
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -25,6 +26,8 @@ import javax.inject.Inject
 
 data class RegionsUiState(
     val regions: List<OfflineRegion> = emptyList(),
+    val searchQuery: String = "",
+    val showInstalledOnly: Boolean = false,
     val totalUsedBytes: Long = 0L,
     val activeProgress: Map<String, InstallProgress> = emptyMap(),
     val statusMessage: String? = null
@@ -47,15 +50,36 @@ class RegionsViewModel @Inject constructor(
         viewModelScope.launch {
             mapRepository.observeRegions().collect { regions ->
                 val used = mapRepository.getTotalUsedBytes() +
-                    regions.filter { it.format == TileFormat.MAPLIBRE_OFFLINE }.sumOf { it.sizeBytes }
+                    regions.filter {
+                        it.format == TileFormat.MAPLIBRE_OFFLINE && it.status == RegionStatus.INSTALLED
+                    }.sumOf { it.sizeBytes }
                 _uiState.update { it.copy(regions = regions, totalUsedBytes = used) }
             }
         }
     }
 
-    fun installRegion(regionId: String) {
+    fun onSearchQueryChanged(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    fun onFilterChanged(installedOnly: Boolean) {
+        _uiState.update { it.copy(showInstalledOnly = installedOnly) }
+    }
+
+    fun installRegion(region: OfflineRegion) {
         viewModelScope.launch {
-            mapRepository.installRegion(regionId).collect(::handleProgress)
+            if (region.format == TileFormat.MAPLIBRE_OFFLINE) {
+                areaDownloader.downloadArea(
+                    regionName = region.name,
+                    bounds = region.bounds,
+                    minZoom = region.minZoom.toDouble(),
+                    maxZoom = region.maxZoom.toDouble(),
+                    styleUrl = region.styleUrl ?: MapLibreAreaDownloader.DEFAULT_STYLE_URL,
+                    existingRegionId = region.id
+                ).collect(::handleProgress)
+            } else {
+                mapRepository.installRegion(region.id).collect(::handleProgress)
+            }
         }
     }
 
@@ -97,8 +121,16 @@ class RegionsViewModel @Inject constructor(
         }
     }
 
-    fun cancelDownload(regionId: String) {
-        mapRepository.cancelDownload(regionId)
+    fun cancelDownload(region: OfflineRegion) {
+        if (region.format == TileFormat.MAPLIBRE_OFFLINE) {
+            areaDownloader.cancelAreaDownload(region.id)
+        } else {
+            mapRepository.cancelDownload(region.id)
+        }
+        _uiState.update { state ->
+            val updated = state.activeProgress.toMutableMap().apply { remove(region.id) }
+            state.copy(activeProgress = updated, statusMessage = "Загрузка «${region.name}» отменена")
+        }
     }
 
     fun verifyRegion(regionId: String) {
@@ -131,11 +163,11 @@ class RegionsViewModel @Inject constructor(
             val message = when (progress.phase) {
                 InstallProgress.Phase.COMPLETED -> {
                     updated.remove(progress.regionId)
-                    "Регион успешно установлен"
+                    "Регион успешно скачан"
                 }
                 InstallProgress.Phase.FAILED -> {
                     updated.remove(progress.regionId)
-                    progress.errorMessage ?: "Ошибка установки"
+                    progress.errorMessage ?: "Ошибка загрузки"
                 }
                 else -> {
                     updated[progress.regionId] = progress

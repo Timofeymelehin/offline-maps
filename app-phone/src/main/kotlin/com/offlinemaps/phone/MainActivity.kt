@@ -19,6 +19,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -36,9 +39,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             OfflineMapsTheme {
+                var permissionGrantTick by remember { mutableIntStateOf(0) }
                 val permissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions()
-                ) { /* ViewModels reactively pick up granted GNSS access */ }
+                ) { grants ->
+                    if (grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                        grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+                    ) {
+                        permissionGrantTick++
+                    }
+                }
 
                 LaunchedEffect(Unit) {
                     val perms = buildList {
@@ -97,7 +107,9 @@ class MainActivity : ComponentActivity() {
                         startDestination = ROUTE_MAP,
                         modifier = Modifier.padding(padding)
                     ) {
-                        composable(ROUTE_MAP) { OfflineMapScreen() }
+                        composable(ROUTE_MAP) {
+                            OfflineMapScreen(permissionGrantTick = permissionGrantTick)
+                        }
                         composable(ROUTE_REGIONS) { OfflineRegionsScreen() }
                         composable(ROUTE_UPDATES) { UpdateScreen() }
                     }

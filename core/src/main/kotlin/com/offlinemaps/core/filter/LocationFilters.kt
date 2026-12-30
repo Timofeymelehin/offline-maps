@@ -20,7 +20,7 @@ interface LocationFilter {
  */
 class KalmanLocationFilter(
     private val processNoiseMetersPerSecond: Float = 3.0f,
-    private val maxAccuracyMeters: Float = 65.0f,
+    private val maxAccuracyMeters: Float = 250.0f,
     private val maxPlausibleSpeedMps: Float = 55.0f,
     private val minVarianceMetersSq: Double = 1.0
 ) : LocationFilter {

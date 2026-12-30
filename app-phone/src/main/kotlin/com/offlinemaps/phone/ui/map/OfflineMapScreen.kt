@@ -43,11 +43,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,21 +96,32 @@ import kotlin.math.roundToInt
 private const val SOURCE_TRACK = "source_active_track"
 private const val LAYER_TRACK = "layer_active_track"
 private const val SOURCE_USER = "source_user_location"
+private const val LAYER_USER_HALO = "layer_user_location_halo"
 private const val LAYER_USER = "layer_user_location"
 private const val SOURCE_WAYPOINTS = "source_waypoints"
 private const val LAYER_WAYPOINTS = "layer_waypoints"
 
 @Composable
 fun OfflineMapScreen(
+    permissionGrantTick: Int = 0,
     viewModel: MapViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val latestState by rememberUpdatedState(state)
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var currentZoom by remember { mutableDoubleStateOf(12.0) }
+    var lastHandledRecenter by remember { mutableIntStateOf(0) }
+    var didInitialCenter by remember { mutableStateOf(false) }
     var showDownloadAreaDialog by remember { mutableStateOf(false) }
     var pendingBounds by remember { mutableStateOf<BoundingBox?>(null) }
+
+    LaunchedEffect(permissionGrantTick) {
+        if (permissionGrantTick > 0) {
+            viewModel.restartLocationUpdates()
+        }
+    }
 
     val mapRef = remember { arrayOfNulls<MapLibreMap>(1) }
     val mapView = remember {
@@ -138,8 +152,9 @@ fun OfflineMapScreen(
                     map.uiSettings.isCompassEnabled = false
                     map.uiSettings.isAttributionEnabled = false
                     map.uiSettings.isLogoEnabled = false
-                    map.setStyle(buildStyleBuilder(state.activeRegion)) { style ->
+                    map.setStyle(buildStyleBuilder(latestState.activeRegion)) { style ->
                         ensureOverlayLayers(style)
+                        updateGeoJsonSources(style, latestState)
                     }
                     map.addOnCameraMoveListener {
                         currentZoom = map.cameraPosition.zoom
@@ -150,13 +165,20 @@ fun OfflineMapScreen(
             update = {
                 val map = mapRef[0] ?: return@AndroidView
                 val style = map.style ?: return@AndroidView
-                updateGeoJsonSources(style, state)
+                updateGeoJsonSources(style, latestState)
 
-                val loc = state.currentLocation
-                if (state.followUser && loc != null) {
+                val loc = latestState.currentLocation
+                val forceRecenter = latestState.recenterTrigger != lastHandledRecenter
+                if (loc != null && (forceRecenter || !didInitialCenter)) {
+                    lastHandledRecenter = latestState.recenterTrigger
+                    didInitialCenter = true
+                    val targetZoom = map.cameraPosition.zoom.coerceAtLeast(13.5)
                     map.animateCamera(
-                        CameraUpdateFactory.newLatLng(LatLng(loc.point.latitude, loc.point.longitude)),
-                        400
+                        CameraUpdateFactory.newLatLngZoom(
+                            LatLng(loc.point.latitude, loc.point.longitude),
+                            targetZoom
+                        ),
+                        500
                     )
                 }
             }
@@ -246,11 +268,11 @@ fun OfflineMapScreen(
             ) {
                 Icon(Icons.Default.CloudDownload, contentDescription = "Скачать область")
             }
-            FilledTonalIconButton(onClick = { viewModel.toggleFollowUser() }) {
+            FilledTonalIconButton(onClick = { viewModel.requestRecenterOnUser() }) {
                 Icon(
                     imageVector = Icons.Default.MyLocation,
-                    contentDescription = "Центрировать",
-                    tint = if (state.followUser) MaterialTheme.colorScheme.primary else Color.Gray
+                    contentDescription = "Моё местоположение",
+                    tint = if (state.currentLocation != null) MaterialTheme.colorScheme.primary else Color.Gray
                 )
             }
             FilledTonalIconButton(onClick = { viewModel.cyclePowerProfile() }) {
@@ -615,10 +637,17 @@ private fun ensureOverlayLayers(style: Style) {
     if (style.getSource(SOURCE_USER) == null) {
         style.addSource(GeoJsonSource(SOURCE_USER))
         style.addLayer(
-            CircleLayer(LAYER_USER, SOURCE_USER).withProperties(
+            CircleLayer(LAYER_USER_HALO, SOURCE_USER).withProperties(
                 PropertyFactory.circleColor(AndroidColor.parseColor("#29B6F6")),
-                PropertyFactory.circleRadius(8f),
-                PropertyFactory.circleStrokeWidth(2.5f),
+                PropertyFactory.circleOpacity(0.28f),
+                PropertyFactory.circleRadius(22f)
+            )
+        )
+        style.addLayer(
+            CircleLayer(LAYER_USER, SOURCE_USER).withProperties(
+                PropertyFactory.circleColor(AndroidColor.parseColor("#0288D1")),
+                PropertyFactory.circleRadius(9f),
+                PropertyFactory.circleStrokeWidth(3f),
                 PropertyFactory.circleStrokeColor(AndroidColor.WHITE)
             )
         )
