@@ -28,14 +28,19 @@ import com.offlinemaps.core.sync.SyncConnectionState
 import com.offlinemaps.core.sync.SyncPacket
 import com.offlinemaps.data.location.LocationTrackingService
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
+import com.offlinemaps.phone.traffic.TrafficConfig
+import com.offlinemaps.phone.traffic.TrafficPreferences
+import com.offlinemaps.phone.traffic.TrafficProviderMode
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
@@ -52,6 +57,9 @@ data class MapUiState(
     val powerProfile: PowerProfile = PowerProfile.BALANCED,
     val wearSyncState: SyncConnectionState = SyncConnectionState.DISCONNECTED,
     val areaDownloadProgress: InstallProgress? = null,
+    val trafficConfig: TrafficConfig = TrafficConfig(),
+    val trafficTileUrl: String? = null,
+    val trafficRefreshToken: Int = 0,
     val lastGpxMessage: String? = null,
     val followUser: Boolean = true,
     val recenterTrigger: Int = 0
@@ -64,10 +72,17 @@ class MapViewModel @Inject constructor(
     private val trackRecorder: TrackRecorder,
     private val mapRepository: OfflineMapRepository,
     private val areaDownloader: MapLibreAreaDownloader,
+    private val trafficPreferences: TrafficPreferences,
     private val wearSync: WearSyncTransport
 ) : ViewModel(), SensorEventListener {
 
-    private val _uiState = MutableStateFlow(MapUiState())
+    private val initialTraffic = trafficPreferences.load()
+    private val _uiState = MutableStateFlow(
+        MapUiState(
+            trafficConfig = initialTraffic,
+            trafficTileUrl = initialTraffic.resolveTileUrlTemplate()
+        )
+    )
     val uiState: StateFlow<MapUiState> = _uiState.asStateFlow()
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -76,6 +91,7 @@ class MapViewModel @Inject constructor(
     private val orientationAngles = FloatArray(3)
     private val syncSeq = AtomicLong(1L)
     private var locationJob: Job? = null
+    private var trafficRefreshJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -128,9 +144,86 @@ class MapViewModel @Inject constructor(
         }
 
         restartLocationUpdates()
+        syncTrafficRefreshLoop()
 
         rotationSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
+    }
+
+    fun toggleTraffic() {
+        val current = _uiState.value.trafficConfig
+        val updated = current.copy(isEnabled = !current.isEnabled)
+        trafficPreferences.save(updated)
+        val tileUrl = updated.resolveTileUrlTemplate()
+        _uiState.update {
+            it.copy(
+                trafficConfig = updated,
+                trafficTileUrl = tileUrl,
+                trafficRefreshToken = it.trafficRefreshToken + 1,
+                lastGpxMessage = when {
+                    !updated.isEnabled -> "Слой пробок выключен"
+                    tileUrl != null -> "Онлайн-пробки включены"
+                    else -> "Пробки: локальные отметки (для онлайн-слоя укажите ключ/URL в настройках)"
+                }
+            )
+        }
+        syncTrafficRefreshLoop()
+    }
+
+    fun updateTrafficConfig(
+        mode: TrafficProviderMode,
+        tomTomKey: String,
+        customUrl: String
+    ) {
+        val updated = _uiState.value.trafficConfig.copy(
+            isEnabled = true,
+            providerMode = mode,
+            tomTomApiKey = tomTomKey.trim(),
+            customTileUrl = customUrl.trim()
+        )
+        trafficPreferences.save(updated)
+        val tileUrl = updated.resolveTileUrlTemplate()
+        _uiState.update {
+            it.copy(
+                trafficConfig = updated,
+                trafficTileUrl = tileUrl,
+                trafficRefreshToken = it.trafficRefreshToken + 1,
+                lastGpxMessage = if (tileUrl != null) {
+                    "Источник пробок обновлён"
+                } else {
+                    "Режим локальных отметок пробок"
+                }
+            )
+        }
+        syncTrafficRefreshLoop()
+    }
+
+    fun reportTrafficIncident(category: String, label: String, fallbackPoint: GeoPoint?) {
+        val target = _uiState.value.currentLocation?.point ?: fallbackPoint ?: return
+        viewModelScope.launch {
+            trackRecorder.addWaypoint(
+                name = label,
+                description = "Дорожное событие (офлайн-отметка)",
+                point = target,
+                category = category
+            ).onSuccess {
+                _uiState.update { it.copy(lastGpxMessage = "Отмечено: $label") }
+                wearSync.sendNearbyPois(_uiState.value.waypoints, target, radiusMeters = 5_000.0)
+            }
+        }
+    }
+
+    private fun syncTrafficRefreshLoop() {
+        trafficRefreshJob?.cancel()
+        val cfg = _uiState.value.trafficConfig
+        if (cfg.isEnabled && _uiState.value.trafficTileUrl != null) {
+            trafficRefreshJob = viewModelScope.launch {
+                while (isActive) {
+                    delay(TRAFFIC_REFRESH_INTERVAL_MS)
+                    _uiState.update { it.copy(trafficRefreshToken = it.trafficRefreshToken + 1) }
+                }
+            }
         }
     }
 
@@ -341,7 +434,12 @@ class MapViewModel @Inject constructor(
 
     override fun onCleared() {
         locationJob?.cancel()
+        trafficRefreshJob?.cancel()
         sensorManager.unregisterListener(this)
         super.onCleared()
+    }
+
+    companion object {
+        private const val TRAFFIC_REFRESH_INTERVAL_MS = 120_000L
     }
 }

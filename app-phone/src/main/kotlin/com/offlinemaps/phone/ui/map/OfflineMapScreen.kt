@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Construction
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsNotFixed
@@ -28,15 +29,22 @@ import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.ReportProblem
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Watch
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -46,8 +54,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -70,22 +78,28 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.offlinemaps.core.contract.RecordingState
 import com.offlinemaps.core.geo.GeoMath
 import com.offlinemaps.core.model.BoundingBox
+import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.GnssStatusInfo
 import com.offlinemaps.core.model.OfflineRegion
 import com.offlinemaps.core.model.TileFormat
 import com.offlinemaps.core.sync.SyncConnectionState
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
+import com.offlinemaps.phone.traffic.TrafficProviderMode
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
+import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.RasterLayer
 import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.android.style.sources.RasterSource
+import org.maplibre.android.style.sources.TileSet
 import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
@@ -93,6 +107,10 @@ import org.maplibre.geojson.Point
 import java.util.Locale
 import kotlin.math.roundToInt
 
+private const val SOURCE_TRAFFIC = "source_traffic_flow"
+private const val LAYER_TRAFFIC = "layer_traffic_flow"
+private const val SOURCE_TRAFFIC_INCIDENTS = "source_traffic_incidents"
+private const val LAYER_TRAFFIC_INCIDENTS = "layer_traffic_incidents"
 private const val SOURCE_TRACK = "source_active_track"
 private const val LAYER_TRACK = "layer_active_track"
 private const val SOURCE_USER = "source_user_location"
@@ -100,6 +118,10 @@ private const val LAYER_USER_HALO = "layer_user_location_halo"
 private const val LAYER_USER = "layer_user_location"
 private const val SOURCE_WAYPOINTS = "source_waypoints"
 private const val LAYER_WAYPOINTS = "layer_waypoints"
+
+private const val CAT_TRAFFIC_JAM = "traffic_jam"
+private const val CAT_TRAFFIC_ACCIDENT = "traffic_accident"
+private const val CAT_TRAFFIC_ROADWORK = "traffic_roadwork"
 
 @Composable
 fun OfflineMapScreen(
@@ -113,8 +135,10 @@ fun OfflineMapScreen(
 
     var currentZoom by remember { mutableDoubleStateOf(12.0) }
     var lastHandledRecenter by remember { mutableIntStateOf(0) }
+    var lastTrafficKey by remember { mutableStateOf("") }
     var didInitialCenter by remember { mutableStateOf(false) }
     var showDownloadAreaDialog by remember { mutableStateOf(false) }
+    var showTrafficSettingsDialog by remember { mutableStateOf(false) }
     var pendingBounds by remember { mutableStateOf<BoundingBox?>(null) }
 
     LaunchedEffect(permissionGrantTick) {
@@ -154,6 +178,7 @@ fun OfflineMapScreen(
                     map.uiSettings.isLogoEnabled = false
                     map.setStyle(buildStyleBuilder(latestState.activeRegion)) { style ->
                         ensureOverlayLayers(style)
+                        lastTrafficKey = syncTrafficRasterLayer(style, latestState)
                         updateGeoJsonSources(style, latestState)
                     }
                     map.addOnCameraMoveListener {
@@ -165,6 +190,12 @@ fun OfflineMapScreen(
             update = {
                 val map = mapRef[0] ?: return@AndroidView
                 val style = map.style ?: return@AndroidView
+
+                val expectedTrafficKey = trafficLayerKey(latestState)
+                if (expectedTrafficKey != lastTrafficKey) {
+                    lastTrafficKey = syncTrafficRasterLayer(style, latestState)
+                }
+
                 updateGeoJsonSources(style, latestState)
 
                 val loc = latestState.currentLocation
@@ -184,7 +215,7 @@ fun OfflineMapScreen(
             }
         )
 
-        // Top HUD: GNSS status, Wear BT badge, download progress & toast banner
+        // Top HUD: GNSS status, Traffic controls bar, download progress & toast banner
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -199,6 +230,35 @@ fun OfflineMapScreen(
                 wearSyncState = state.wearSyncState,
                 regionName = state.activeRegion?.name ?: "OpenFreeMap (онлайн / кэш)"
             )
+
+            if (state.trafficConfig.isEnabled) {
+                TrafficControlBar(
+                    isLiveEnabled = state.trafficTileUrl != null,
+                    onReportJam = {
+                        viewModel.reportTrafficIncident(
+                            CAT_TRAFFIC_JAM,
+                            "Пробка",
+                            mapCenterPoint(mapRef[0])
+                        )
+                    },
+                    onReportAccident = {
+                        viewModel.reportTrafficIncident(
+                            CAT_TRAFFIC_ACCIDENT,
+                            "ДТП",
+                            mapCenterPoint(mapRef[0])
+                        )
+                    },
+                    onReportRoadwork = {
+                        viewModel.reportTrafficIncident(
+                            CAT_TRAFFIC_ROADWORK,
+                            "Ремонт дороги",
+                            mapCenterPoint(mapRef[0])
+                        )
+                    },
+                    onOpenSettings = { showTrafficSettingsDialog = true }
+                )
+            }
+
             state.areaDownloadProgress?.let { progress ->
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -233,7 +293,7 @@ fun OfflineMapScreen(
             }
         }
 
-        // Right-side map tools: Compass, Download visible area, Center-on-GPS, Power profile
+        // Right-side map tools: Compass, Traffic, Download visible area, Center-on-GPS, Power profile
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
@@ -252,6 +312,19 @@ fun OfflineMapScreen(
                     )
                 }
             )
+            FilledTonalIconButton(
+                onClick = { viewModel.toggleTraffic() },
+                colors = if (state.trafficConfig.isEnabled) {
+                    IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = Color(0xFFFFB300),
+                        contentColor = Color.Black
+                    )
+                } else {
+                    IconButtonDefaults.filledTonalIconButtonColors()
+                }
+            ) {
+                Icon(Icons.Default.Traffic, contentDescription = "Пробки")
+            }
             FilledTonalIconButton(
                 onClick = {
                     val b = mapRef[0]?.projection?.visibleRegion?.latLngBounds
@@ -353,6 +426,181 @@ fun OfflineMapScreen(
             }
         )
     }
+
+    if (showTrafficSettingsDialog) {
+        TrafficSettingsDialog(
+            currentMode = state.trafficConfig.providerMode,
+            currentTomTomKey = state.trafficConfig.tomTomApiKey,
+            currentCustomUrl = state.trafficConfig.customTileUrl,
+            onDismiss = { showTrafficSettingsDialog = false },
+            onSave = { mode, key, url ->
+                viewModel.updateTrafficConfig(mode, key, url)
+                showTrafficSettingsDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun TrafficControlBar(
+    isLiveEnabled: Boolean,
+    onReportJam: () -> Unit,
+    onReportAccident: () -> Unit,
+    onReportRoadwork: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        tonalElevation = 4.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = false,
+                    onClick = onReportJam,
+                    label = { Text("Пробка", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Traffic,
+                            contentDescription = null,
+                            tint = Color(0xFFE53935),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = onReportAccident,
+                    label = { Text("ДТП", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.ReportProblem,
+                            contentDescription = null,
+                            tint = Color(0xFFFF3D00),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = onReportRoadwork,
+                    label = { Text("Ремонт", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Construction,
+                            contentDescription = null,
+                            tint = Color(0xFFFFB300),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                )
+            }
+            IconButton(onClick = onOpenSettings) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = "Настройки пробок",
+                    tint = if (isLiveEnabled) Color(0xFF66BB6A) else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrafficSettingsDialog(
+    currentMode: TrafficProviderMode,
+    currentTomTomKey: String,
+    currentCustomUrl: String,
+    onDismiss: () -> Unit,
+    onSave: (TrafficProviderMode, String, String) -> Unit
+) {
+    var mode by remember { mutableStateOf(currentMode) }
+    var tomTomKey by remember { mutableStateOf(currentTomTomKey) }
+    var customUrl by remember { mutableStateOf(currentCustomUrl) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Настройки слоя пробок") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { mode = TrafficProviderMode.LOCAL_ONLY }
+                ) {
+                    RadioButton(
+                        selected = mode == TrafficProviderMode.LOCAL_ONLY,
+                        onClick = { mode = TrafficProviderMode.LOCAL_ONLY }
+                    )
+                    Text("Локальные отметки (офлайн)", style = MaterialTheme.typography.bodyMedium)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { mode = TrafficProviderMode.TOMTOM_FREE_KEY }
+                ) {
+                    RadioButton(
+                        selected = mode == TrafficProviderMode.TOMTOM_FREE_KEY,
+                        onClick = { mode = TrafficProviderMode.TOMTOM_FREE_KEY }
+                    )
+                    Text("TomTom Traffic (Free API Key)", style = MaterialTheme.typography.bodyMedium)
+                }
+                if (mode == TrafficProviderMode.TOMTOM_FREE_KEY) {
+                    OutlinedTextField(
+                        value = tomTomKey,
+                        onValueChange = { tomTomKey = it },
+                        label = { Text("TomTom API Key") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        "Бесплатный ключ выдаётся на developer.tomtom.com.",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { mode = TrafficProviderMode.CUSTOM_XYZ_URL }
+                ) {
+                    RadioButton(
+                        selected = mode == TrafficProviderMode.CUSTOM_XYZ_URL,
+                        onClick = { mode = TrafficProviderMode.CUSTOM_XYZ_URL }
+                    )
+                    Text("Свой XYZ тайл-сервер", style = MaterialTheme.typography.bodyMedium)
+                }
+                if (mode == TrafficProviderMode.CUSTOM_XYZ_URL) {
+                    OutlinedTextField(
+                        value = customUrl,
+                        onValueChange = { customUrl = it },
+                        label = { Text("https://.../{z}/{x}/{y}.png") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(mode, tomTomKey, customUrl) }) {
+                Text("Сохранить")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
+}
+
+private fun mapCenterPoint(map: MapLibreMap?): GeoPoint? {
+    val target = map?.cameraPosition?.target ?: return null
+    return GeoPoint(target.latitude, target.longitude)
 }
 
 private fun buildStyleBuilder(region: OfflineRegion?): Style.Builder = when {
@@ -362,6 +610,38 @@ private fun buildStyleBuilder(region: OfflineRegion?): Style.Builder = when {
         Style.Builder().fromUri(region.styleUrl!!)
     else ->
         Style.Builder().fromUri(MapLibreAreaDownloader.DEFAULT_STYLE_URL)
+}
+
+private fun trafficLayerKey(state: MapUiState): String {
+    return if (state.trafficConfig.isEnabled && !state.trafficTileUrl.isNullOrBlank()) {
+        "${state.trafficTileUrl}#${state.trafficRefreshToken}"
+    } else {
+        "OFF"
+    }
+}
+
+private fun syncTrafficRasterLayer(style: Style, state: MapUiState): String {
+    val key = trafficLayerKey(state)
+    runCatching { style.removeLayer(LAYER_TRAFFIC) }
+    runCatching { style.removeSource(SOURCE_TRAFFIC) }
+
+    val baseUrl = state.trafficTileUrl
+    if (state.trafficConfig.isEnabled && !baseUrl.isNullOrBlank()) {
+        val separator = if (baseUrl.contains('?')) '&' else '?'
+        val versionedUrl = "$baseUrl${separator}r=${state.trafficRefreshToken}"
+        val tileSet = TileSet("2.1.0", versionedUrl)
+        val source = RasterSource(SOURCE_TRAFFIC, tileSet, 256)
+        val layer = RasterLayer(LAYER_TRAFFIC, SOURCE_TRAFFIC).withProperties(
+            PropertyFactory.rasterOpacity(0.85f)
+        )
+        style.addSource(source)
+        if (style.getLayer(LAYER_TRACK) != null) {
+            style.addLayerBelow(layer, LAYER_TRACK)
+        } else {
+            style.addLayer(layer)
+        }
+    }
+    return key
 }
 
 @Composable
@@ -634,6 +914,25 @@ private fun ensureOverlayLayers(style: Style) {
             )
         )
     }
+    if (style.getSource(SOURCE_TRAFFIC_INCIDENTS) == null) {
+        style.addSource(GeoJsonSource(SOURCE_TRAFFIC_INCIDENTS))
+        style.addLayer(
+            CircleLayer(LAYER_TRAFFIC_INCIDENTS, SOURCE_TRAFFIC_INCIDENTS).withProperties(
+                PropertyFactory.circleColor(
+                    Expression.match(
+                        Expression.get("category"),
+                        Expression.color(AndroidColor.parseColor("#E53935")),
+                        Expression.stop(CAT_TRAFFIC_JAM, Expression.color(AndroidColor.parseColor("#E53935"))),
+                        Expression.stop(CAT_TRAFFIC_ACCIDENT, Expression.color(AndroidColor.parseColor("#FF3D00"))),
+                        Expression.stop(CAT_TRAFFIC_ROADWORK, Expression.color(AndroidColor.parseColor("#FFB300")))
+                    )
+                ),
+                PropertyFactory.circleRadius(9f),
+                PropertyFactory.circleStrokeWidth(2.5f),
+                PropertyFactory.circleStrokeColor(AndroidColor.WHITE)
+            )
+        )
+    }
     if (style.getSource(SOURCE_USER) == null) {
         style.addSource(GeoJsonSource(SOURCE_USER))
         style.addLayer(
@@ -664,10 +963,25 @@ private fun updateGeoJsonSources(style: Style, state: MapUiState) {
         }
     }
     style.getSourceAs<GeoJsonSource>(SOURCE_WAYPOINTS)?.let { src ->
-        val features = state.waypoints.map {
+        val regular = state.waypoints.filter { !it.category.startsWith("traffic_") }
+        val features = regular.map {
             Feature.fromGeometry(Point.fromLngLat(it.point.longitude, it.point.latitude))
         }
         src.setGeoJson(FeatureCollection.fromFeatures(features))
+    }
+    style.getSourceAs<GeoJsonSource>(SOURCE_TRAFFIC_INCIDENTS)?.let { src ->
+        if (state.trafficConfig.isEnabled) {
+            val incidents = state.waypoints.filter { it.category.startsWith("traffic_") }
+            val features = incidents.map { wpt ->
+                Feature.fromGeometry(Point.fromLngLat(wpt.point.longitude, wpt.point.latitude)).apply {
+                    addStringProperty("category", wpt.category)
+                    addStringProperty("name", wpt.name)
+                }
+            }
+            src.setGeoJson(FeatureCollection.fromFeatures(features))
+        } else {
+            src.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+        }
     }
     style.getSourceAs<GeoJsonSource>(SOURCE_USER)?.let { src ->
         val fix = state.currentLocation
