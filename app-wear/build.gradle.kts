@@ -24,7 +24,7 @@ val sharedKeyAlias: String? = System.getenv("SIGNING_KEY_ALIAS")
 val sharedKeyPass: String? = System.getenv("SIGNING_KEY_PASSWORD")
     ?: signingProps.getProperty("keyPassword")
 val hasSharedSigning = !sharedStorePath.isNullOrBlank() &&
-    rootProject.file(sharedStorePath).exists() &&
+    file(sharedStorePath).exists() &&
     !sharedStorePass.isNullOrBlank() &&
     !sharedKeyAlias.isNullOrBlank() &&
     !sharedKeyPass.isNullOrBlank()
