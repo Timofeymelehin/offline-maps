@@ -54,6 +54,15 @@ import com.offlinemaps.core.model.TileFormat
 import java.util.Locale
 import kotlin.math.roundToInt
 
+object RegionActionResolver {
+    /**
+     * Allows starting (or retrying) a download whenever no active in-memory download is running
+     * and the region is not already installed — even if Room still holds a stale DOWNLOADING flag.
+     */
+    fun canStartDownload(status: RegionStatus, hasActiveProgress: Boolean): Boolean =
+        !hasActiveProgress && status != RegionStatus.INSTALLED
+}
+
 @Composable
 fun OfflineRegionsScreen(
     viewModel: RegionsViewModel = hiltViewModel()
@@ -249,6 +258,10 @@ private fun RegionRow(
     onDelete: () -> Unit
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
+        val canDownload = RegionActionResolver.canStartDownload(
+            status = region.status,
+            hasActiveProgress = progress != null
+        )
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -265,12 +278,15 @@ private fun RegionRow(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                val displayStatus = if (region.status == RegionStatus.DOWNLOADING && progress == null) {
+                    RegionStatus.AVAILABLE
+                } else {
+                    region.status
+                }
                 StatusChip(
-                    status = region.status,
+                    status = displayStatus,
                     onClick = {
-                        if (progress == null &&
-                            (region.status == RegionStatus.AVAILABLE || region.status == RegionStatus.CORRUPTED)
-                        ) {
+                        if (canDownload) {
                             onInstall()
                         }
                     }
@@ -298,7 +314,7 @@ private fun RegionRow(
                         Icon(Icons.Default.Close, contentDescription = null)
                         Text(" Отмена")
                     }
-                } else if (region.status == RegionStatus.AVAILABLE || region.status == RegionStatus.CORRUPTED) {
+                } else if (canDownload) {
                     FilledTonalButton(onClick = onInstall) {
                         Icon(Icons.Default.Download, contentDescription = null)
                         Text(" Скачать")

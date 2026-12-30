@@ -367,6 +367,20 @@ class OfflineMapRepositoryImpl @Inject constructor(
         cancelFlags[regionId]?.set(true)
     }
 
+    override suspend fun resetStaleDownloads(activeIds: Set<String>) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        regionDao.observeRegions().first().forEach { entity ->
+            if (entity.status == RegionStatus.DOWNLOADING.name && entity.id !in activeIds) {
+                regionDao.updateProgress(
+                    regionId = entity.id,
+                    status = RegionStatus.AVAILABLE.name,
+                    downloadedBytes = 0L,
+                    updatedAtMs = now
+                )
+            }
+        }
+    }
+
     override suspend fun seedDefaultCatalogIfEmpty() = withContext(Dispatchers.IO) {
         val existingIds = regionDao.observeRegions().first().mapTo(mutableSetOf()) { it.id }
         val now = System.currentTimeMillis()

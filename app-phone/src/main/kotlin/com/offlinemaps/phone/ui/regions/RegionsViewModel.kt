@@ -49,6 +49,8 @@ class RegionsViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             mapRepository.seedDefaultCatalogIfEmpty()
+            val activeIds = areaDownloader.activeDownloads.value.keys + httpDownloads.value.keys
+            mapRepository.resetStaleDownloads(activeIds)
         }
         viewModelScope.launch {
             mapRepository.observeRegions().collect { regions ->
@@ -144,7 +146,7 @@ class RegionsViewModel @Inject constructor(
 
     fun cancelDownload(region: OfflineRegion) {
         if (region.format == TileFormat.MAPLIBRE_OFFLINE) {
-            areaDownloader.cancelAreaDownload(region.id, region.name)
+            areaDownloader.cancelAreaDownload(region)
         } else {
             mapRepository.cancelDownload(region.id)
             httpDownloads.update { it - region.id }

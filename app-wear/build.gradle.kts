@@ -14,8 +14,8 @@ android {
         applicationId = "com.offlinemaps.phone" // Same appId enables local Wearable Data Layer pairing
         minSdk = 30
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = 5
+        versionName = "1.0.4"
     }
 
     buildFeatures {

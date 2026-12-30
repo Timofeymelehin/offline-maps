@@ -1,9 +1,11 @@
 package com.offlinemaps.phone
 
+import com.offlinemaps.core.model.RegionStatus
 import com.offlinemaps.phone.map.OfflineDownloadCompletionGuard
 import com.offlinemaps.phone.traffic.TrafficConfig
 import com.offlinemaps.phone.traffic.TrafficProviderMode
 import com.offlinemaps.phone.ui.map.CameraZoomHelper
+import com.offlinemaps.phone.ui.regions.RegionActionResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -95,5 +97,18 @@ class OfflineDownloadAndCameraTest {
             customTileUrl = "https://example.com/traffic/{z}/{x}/{y}.png"
         )
         assertEquals("https://example.com/traffic/{z}/{x}/{y}.png", customValid.resolveTileUrlTemplate())
+    }
+
+    @Test
+    fun regionActionResolverAllowsRetryingStaleDownloadingState() {
+        assertTrue(RegionActionResolver.canStartDownload(RegionStatus.AVAILABLE, hasActiveProgress = false))
+        assertTrue(RegionActionResolver.canStartDownload(RegionStatus.CORRUPTED, hasActiveProgress = false))
+        assertTrue(RegionActionResolver.canStartDownload(RegionStatus.UPDATE_AVAILABLE, hasActiveProgress = false))
+        // Crucial regression test: zombie DOWNLOADING left after cancel/crash MUST stay downloadable!
+        assertTrue(RegionActionResolver.canStartDownload(RegionStatus.DOWNLOADING, hasActiveProgress = false))
+
+        assertFalse(RegionActionResolver.canStartDownload(RegionStatus.DOWNLOADING, hasActiveProgress = true))
+        assertFalse(RegionActionResolver.canStartDownload(RegionStatus.AVAILABLE, hasActiveProgress = true))
+        assertFalse(RegionActionResolver.canStartDownload(RegionStatus.INSTALLED, hasActiveProgress = false))
     }
 }

@@ -79,6 +79,7 @@ class MapLibreAreaDownloader @Inject constructor(
     }
 
     private val activeNativeRegions = ConcurrentHashMap<String, MapLibreOfflineRegion>()
+    private val cancelledRegionIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private val _activeDownloads = MutableStateFlow<Map<String, InstallProgress>>(emptyMap())
     val activeDownloads: StateFlow<Map<String, InstallProgress>> = _activeDownloads.asStateFlow()
@@ -106,6 +107,7 @@ class MapLibreAreaDownloader @Inject constructor(
                 .ifBlank { (System.currentTimeMillis() / 1000).toString() })
 
         if (_activeDownloads.value.containsKey(regionId)) return
+        cancelledRegionIds.remove(regionId)
 
         val estimatedTiles = RussianRegionsCatalog.estimateTileCount(
             bounds = bounds,
@@ -155,6 +157,15 @@ class MapLibreAreaDownloader @Inject constructor(
                 metadata,
                 object : OfflineManager.CreateOfflineRegionCallback {
                     override fun onCreate(region: MapLibreOfflineRegion) {
+                        // If user cancelled before async onCreate completed, abort immediately.
+                        if (cancelledRegionIds.remove(regionId)) {
+                            region.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
+                            region.delete(object : MapLibreOfflineRegion.OfflineRegionDeleteCallback {
+                                override fun onDelete() = Unit
+                                override fun onError(error: String) = Unit
+                            })
+                            return
+                        }
                         activeNativeRegions[regionId] = region
                         region.setObserver(object : MapLibreOfflineRegion.OfflineRegionObserver {
                             override fun onStatusChanged(status: OfflineRegionStatus) {
@@ -249,17 +260,29 @@ class MapLibreAreaDownloader @Inject constructor(
         }
     }
 
-    fun cancelAreaDownload(regionId: String, regionName: String = regionId) {
+    fun cancelAreaDownload(region: OfflineRegion) {
+        cancelledRegionIds.add(region.id)
+        _activeDownloads.update { it - region.id }
+        resetRegionStatusToAvailable(
+            regionId = region.id,
+            regionName = region.name,
+            bounds = region.bounds,
+            minZoom = region.minZoom.toDouble(),
+            maxZoom = region.maxZoom.toDouble(),
+            styleUrl = region.styleUrl ?: DEFAULT_STYLE_URL
+        )
         mainScope.launch(Dispatchers.Main.immediate) {
-            activeNativeRegions.remove(regionId)?.let { region ->
-                region.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
-                region.delete(object : MapLibreOfflineRegion.OfflineRegionDeleteCallback {
+            val existing = activeNativeRegions.remove(region.id)
+            if (existing != null) {
+                existing.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
+                existing.delete(object : MapLibreOfflineRegion.OfflineRegionDeleteCallback {
                     override fun onDelete() = Unit
                     override fun onError(error: String) = Unit
                 })
             }
-            _activeDownloads.update { it - regionId }
-            _events.tryEmit(AreaDownloadEvent.Cancelled(regionId, regionName))
+            // Also sweep any leftover native MapLibre entries matching this name.
+            deleteMapLibreRegion(region.name)
+            _events.tryEmit(AreaDownloadEvent.Cancelled(region.id, region.name))
         }
     }
 

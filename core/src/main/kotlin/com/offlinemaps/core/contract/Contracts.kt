@@ -62,6 +62,7 @@ interface OfflineMapRepository {
         bounds: BoundingBox? = null
     ): Flow<InstallProgress>
     fun cancelDownload(regionId: String)
+    suspend fun resetStaleDownloads(activeIds: Set<String>)
     suspend fun seedDefaultCatalogIfEmpty()
     suspend fun registerOfflineRegion(region: OfflineRegion): Result<Unit>
     suspend fun importLocalPackage(filePath: String, regionName: String? = null): Result<OfflineRegion>
