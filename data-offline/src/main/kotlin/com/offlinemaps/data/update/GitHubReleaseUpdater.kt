@@ -38,7 +38,7 @@ class GitHubReleaseUpdater @Inject constructor(
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val updatesDir: File by lazy {
-        File(context.cacheDir, "updates").apply { mkdirs() }
+        File(context.filesDir, "updates").apply { mkdirs() }
     }
     private val json = Json { ignoreUnknownKeys = true }
 

@@ -1,3 +1,6 @@
+.signing/
+*.jks
+*.keystore
 local.properties
 .gradle/
 **/build/

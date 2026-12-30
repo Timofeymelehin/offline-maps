@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -5,6 +7,27 @@ plugins {
     alias(libs.plugins.ksp)
     alias(libs.plugins.hilt)
 }
+
+val signingProps = Properties().apply {
+    val file = rootProject.file(".signing/signing.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+val sharedStorePath: String? = System.getenv("SIGNING_KEYSTORE_PATH")
+    ?: signingProps.getProperty("storeFile")?.let { rootProject.file(it).absolutePath }
+val sharedStorePass: String? = System.getenv("SIGNING_STORE_PASSWORD")
+    ?: signingProps.getProperty("storePassword")
+val sharedKeyAlias: String? = System.getenv("SIGNING_KEY_ALIAS")
+    ?: signingProps.getProperty("keyAlias")
+val sharedKeyPass: String? = System.getenv("SIGNING_KEY_PASSWORD")
+    ?: signingProps.getProperty("keyPassword")
+val hasSharedSigning = !sharedStorePath.isNullOrBlank() &&
+    rootProject.file(sharedStorePath).exists() &&
+    !sharedStorePass.isNullOrBlank() &&
+    !sharedKeyAlias.isNullOrBlank() &&
+    !sharedKeyPass.isNullOrBlank()
 
 android {
     namespace = "com.offlinemaps.wear"
@@ -14,8 +37,27 @@ android {
         applicationId = "com.offlinemaps.phone" // Same appId enables local Wearable Data Layer pairing
         minSdk = 30
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.0.5"
+        versionCode = 7
+        versionName = "1.0.6"
+    }
+
+    signingConfigs {
+        if (hasSharedSigning) {
+            create("shared") {
+                storeFile = file(sharedStorePath!!)
+                storePassword = sharedStorePass
+                keyAlias = sharedKeyAlias
+                keyPassword = sharedKeyPass
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            if (hasSharedSigning) {
+                signingConfig = signingConfigs.getByName("shared")
+            }
+        }
     }
 
     buildFeatures {

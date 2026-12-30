@@ -1,7 +1,12 @@
 package com.offlinemaps.phone
 
+import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.RegionStatus
 import com.offlinemaps.phone.map.OfflineDownloadCompletionGuard
+import com.offlinemaps.phone.places.MapPlace
+import com.offlinemaps.phone.places.PlaceCategoryMapper
+import com.offlinemaps.phone.places.PlaceExtractor
+import com.offlinemaps.phone.places.PlaceFilterGroup
 import com.offlinemaps.phone.traffic.TrafficConfig
 import com.offlinemaps.phone.traffic.TrafficProviderMode
 import com.offlinemaps.phone.ui.map.CameraZoomHelper
@@ -121,5 +126,37 @@ class OfflineDownloadAndCameraTest {
             customTileUrl = "https://example.com/{z}/{x}/{y}.png"
         )
         assertNull(offlineConfig.resolveTileUrlTemplate())
+    }
+
+    @Test
+    fun placeCategoryMapperPrioritizesRussianNamesAndMapsCategories() {
+        assertEquals("Кремль", PlaceCategoryMapper.pickLocalizedName("Кремль", "Kremlin", "Kremlin"))
+        assertEquals("Café", PlaceCategoryMapper.pickLocalizedName(null, "Café", "Cafe"))
+        assertEquals("Moscow", PlaceCategoryMapper.pickLocalizedName("", " ", "Moscow"))
+        assertNull(PlaceCategoryMapper.pickLocalizedName(null, "", null))
+
+        assertEquals("Аптека", PlaceCategoryMapper.labelRu("poi", "pharmacy"))
+        assertEquals(PlaceFilterGroup.HEALTH, PlaceCategoryMapper.filterGroup("poi", "pharmacy"))
+        assertEquals("АЗС", PlaceCategoryMapper.labelRu("amenity", "fuel"))
+        assertEquals(PlaceFilterGroup.FUEL, PlaceCategoryMapper.filterGroup("amenity", "fuel"))
+        assertEquals("Кафе", PlaceCategoryMapper.labelRu("poi", "cafe"))
+        assertEquals(PlaceFilterGroup.FOOD, PlaceCategoryMapper.filterGroup("poi", "cafe"))
+    }
+
+    @Test
+    fun placeExtractorFiltersAndSortsByDistance() {
+        val origin = GeoPoint(56.3269, 44.0059)
+        val places = listOf(
+            MapPlace("1", "Дальнее кафе", "cafe", "Кафе", PlaceFilterGroup.FOOD, GeoPoint(56.3400, 44.0059)),
+            MapPlace("2", "Близкое кафе", "cafe", "Кафе", PlaceFilterGroup.FOOD, GeoPoint(56.3275, 44.0059)),
+            MapPlace("3", "Парк", "park", "Парк / сквер", PlaceFilterGroup.PARK, GeoPoint(56.3270, 44.0060))
+        )
+        val food = PlaceExtractor.filterAndSort(places, PlaceFilterGroup.FOOD, "", origin)
+        assertEquals(2, food.size)
+        assertEquals("Близкое кафе", food.first().name)
+
+        val searched = PlaceExtractor.filterAndSort(places, PlaceFilterGroup.ALL, "парк", origin)
+        assertEquals(1, searched.size)
+        assertEquals("Парк", searched.first().name)
     }
 }

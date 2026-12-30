@@ -1,40 +1,55 @@
 package com.offlinemaps.phone.ui.map
 
 import android.graphics.Color as AndroidColor
+import android.graphics.RectF
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.BatterySaver
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Construction
+import androidx.compose.material.icons.filled.Directions
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsNotFixed
 import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.ReportProblem
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Watch
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
@@ -43,6 +58,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
@@ -81,9 +98,13 @@ import com.offlinemaps.core.model.BoundingBox
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.GnssStatusInfo
 import com.offlinemaps.core.model.OfflineRegion
+import com.offlinemaps.core.model.OfflineRoute
 import com.offlinemaps.core.model.TileFormat
 import com.offlinemaps.core.sync.SyncConnectionState
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
+import com.offlinemaps.phone.places.MapPlace
+import com.offlinemaps.phone.places.PlaceExtractor
+import com.offlinemaps.phone.places.PlaceFilterGroup
 import com.offlinemaps.phone.traffic.TrafficProviderMode
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -113,6 +134,11 @@ private const val SOURCE_TRAFFIC_INCIDENTS = "source_traffic_incidents"
 private const val LAYER_TRAFFIC_INCIDENTS = "layer_traffic_incidents"
 private const val SOURCE_TRACK = "source_active_track"
 private const val LAYER_TRACK = "layer_active_track"
+private const val SOURCE_ROUTE_PREVIEW = "source_route_preview"
+private const val LAYER_ROUTE_PREVIEW = "layer_route_preview"
+private const val SOURCE_SELECTED_PLACE = "source_selected_place"
+private const val LAYER_SELECTED_PLACE_HALO = "layer_selected_place_halo"
+private const val LAYER_SELECTED_PLACE = "layer_selected_place"
 private const val SOURCE_USER = "source_user_location"
 private const val LAYER_USER_HALO = "layer_user_location_halo"
 private const val LAYER_USER = "layer_user_location"
@@ -133,6 +159,7 @@ object CameraZoomHelper {
     fun targetZoomForRecenter(currentZoom: Double): Double = maxOf(currentZoom, RECENTER_MIN_ZOOM)
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OfflineMapScreen(
     permissionGrantTick: Int = 0,
@@ -149,6 +176,7 @@ fun OfflineMapScreen(
     var didInitialCenter by remember { mutableStateOf(false) }
     var showDownloadAreaDialog by remember { mutableStateOf(false) }
     var showTrafficSettingsDialog by remember { mutableStateOf(false) }
+    var showPlacesSheet by remember { mutableStateOf(false) }
     var pendingBounds by remember { mutableStateOf<BoundingBox?>(null) }
 
     LaunchedEffect(permissionGrantTick) {
@@ -213,6 +241,23 @@ fun OfflineMapScreen(
                     }
                     map.addOnCameraMoveListener {
                         currentZoom = map.cameraPosition.zoom
+                    }
+                    map.addOnMapClickListener { latLng ->
+                        val screenPt = map.projection.toScreenLocation(latLng)
+                        val pad = 28f * context.resources.displayMetrics.density
+                        val hitBox = RectF(
+                            screenPt.x - pad,
+                            screenPt.y - pad,
+                            screenPt.x + pad,
+                            screenPt.y + pad
+                        )
+                        val features = runCatching { map.queryRenderedFeatures(hitBox) }.getOrDefault(emptyList())
+                        val tapped = PlaceExtractor.fromFeatures(
+                            features = features,
+                            fallbackPoint = GeoPoint(latLng.latitude, latLng.longitude)
+                        )
+                        viewModel.selectPlace(tapped)
+                        true
                     }
                 }
                 mapView
@@ -328,6 +373,27 @@ fun OfflineMapScreen(
                 }
             )
             FilledTonalIconButton(
+                onClick = {
+                    val map = mapInstance
+                    val refPoint = latestState.currentLocation?.point
+                        ?: mapCenterPoint(map)
+                        ?: GeoPoint(56.3269, 44.0059)
+                    val features = if (map != null) {
+                        val rect = RectF(0f, 0f, mapView.width.toFloat(), mapView.height.toFloat())
+                        runCatching { map.queryRenderedFeatures(rect) }.getOrDefault(emptyList())
+                    } else emptyList()
+                    val places = PlaceExtractor.collectNamedPlaces(
+                        features = features,
+                        savedWaypoints = latestState.waypoints,
+                        referenceCenter = refPoint
+                    )
+                    viewModel.updateVisibleMapPlaces(places)
+                    showPlacesSheet = true
+                }
+            ) {
+                Icon(Icons.Default.Place, contentDescription = "Места")
+            }
+            FilledTonalIconButton(
                 onClick = { viewModel.toggleTraffic() },
                 colors = if (state.trafficConfig.isEnabled) {
                     IconButtonDefaults.filledTonalIconButtonColors(
@@ -384,7 +450,7 @@ fun OfflineMapScreen(
             }
         }
 
-        // Bottom HUD: Scale bar + Track recorder bar
+        // Bottom HUD: Selected Place card (if any) + Scale bar + Track recorder bar
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -392,6 +458,16 @@ fun OfflineMapScreen(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            state.selectedPlace?.let { place ->
+                SelectedPlaceCard(
+                    place = place,
+                    currentLocation = state.currentLocation?.point,
+                    route = state.previewRoute,
+                    onSave = viewModel::saveSelectedPlace,
+                    onRoute = { viewModel.buildOfflineRouteTo(place) },
+                    onDismiss = viewModel::clearSelectedPlace
+                )
+            }
             ScaleBar(
                 latitude = state.currentLocation?.point?.latitude ?: 55.75,
                 zoom = currentZoom
@@ -470,6 +546,187 @@ fun OfflineMapScreen(
             }
         )
     }
+
+    if (showPlacesSheet) {
+        PlacesBrowserSheet(
+            places = state.visibleMapPlaces,
+            referencePoint = state.currentLocation?.point ?: mapCenterPoint(mapInstance) ?: GeoPoint(56.3269, 44.0059),
+            onDismiss = { showPlacesSheet = false },
+            onSelectPlace = { place ->
+                showPlacesSheet = false
+                viewModel.selectPlace(place)
+                mapInstance?.animateCamera(
+                    CameraUpdateFactory.newLatLngZoom(
+                        LatLng(place.point.latitude, place.point.longitude),
+                        CameraZoomHelper.targetZoomForRecenter(currentZoom)
+                    ),
+                    550
+                )
+            }
+        )
+    }
+}
+
+@Composable
+private fun SelectedPlaceCard(
+    place: MapPlace,
+    currentLocation: GeoPoint?,
+    route: OfflineRoute?,
+    onSave: () -> Unit,
+    onRoute: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val distText = currentLocation?.let { formatDistance(GeoMath.distanceMeters(it, place.point)) }
+    val bearingText = currentLocation?.let { "${GeoMath.bearingDegrees(it, place.point).roundToInt()}°" }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(place.name, style = MaterialTheme.typography.titleMedium)
+                    val meta = buildList {
+                        add(place.categoryLabelRu)
+                        if (distText != null) add(distText)
+                        if (bearingText != null) add("азимут $bearingText")
+                    }.joinToString(" • ")
+                    Text(
+                        text = meta,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = String.format(Locale.US, "%.5f, %.5f", place.point.latitude, place.point.longitude),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Закрыть")
+                }
+            }
+            if (route != null) {
+                val mins = (route.estimatedDurationSeconds / 60L).coerceAtLeast(1L)
+                Text(
+                    text = "Маршрут: ${formatDistance(route.totalDistanceMeters)} • ~$mins мин пешком",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(onClick = onSave) {
+                    Icon(
+                        imageVector = if (place.isSavedWaypoint) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                        contentDescription = null
+                    )
+                    Text(if (place.isSavedWaypoint) " Сохранено" else " Сохранить")
+                }
+                OutlinedButton(onClick = onRoute) {
+                    Icon(Icons.Default.Directions, contentDescription = null)
+                    Text(" Маршрут")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PlacesBrowserSheet(
+    places: List<MapPlace>,
+    referencePoint: GeoPoint,
+    onDismiss: () -> Unit,
+    onSelectPlace: (MapPlace) -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    var selectedGroup by remember { mutableStateOf(PlaceFilterGroup.ALL) }
+
+    val filtered = remember(places, query, selectedGroup, referencePoint) {
+        PlaceExtractor.filterAndSort(places, selectedGroup, query, referencePoint)
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.75f)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("Места на карте (${filtered.size})", style = MaterialTheme.typography.titleLarge)
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                placeholder = { Text("Поиск места…") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                PlaceFilterGroup.entries.forEach { group ->
+                    FilterChip(
+                        selected = selectedGroup == group,
+                        onClick = { selectedGroup = group },
+                        label = { Text(group.labelRu, style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+            if (filtered.isEmpty()) {
+                Text(
+                    text = "На этом участке карты места не найдены. Приблизьте карту до города и нажмите «Места» снова.",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(vertical = 12.dp)
+                )
+            } else {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(filtered, key = { it.id }) { place ->
+                        val dist = GeoMath.distanceMeters(referencePoint, place.point)
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectPlace(place) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(place.name, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = place.categoryLabelRu,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = formatDistance(dist),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatDistance(meters: Double): String = if (meters >= 1000.0) {
+    String.format(Locale.US, "%.1f км", meters / 1000.0)
+} else {
+    "${meters.roundToInt()} м"
 }
 
 @Composable
@@ -977,6 +1234,35 @@ private fun ensureOverlayLayers(style: Style) {
             )
         )
     }
+    if (style.getSource(SOURCE_ROUTE_PREVIEW) == null) {
+        style.addSource(GeoJsonSource(SOURCE_ROUTE_PREVIEW))
+        style.addLayer(
+            LineLayer(LAYER_ROUTE_PREVIEW, SOURCE_ROUTE_PREVIEW).withProperties(
+                PropertyFactory.lineColor(AndroidColor.parseColor("#00E676")),
+                PropertyFactory.lineWidth(5f),
+                PropertyFactory.lineDasharray(arrayOf(2.0f, 1.5f)),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND)
+            )
+        )
+    }
+    if (style.getSource(SOURCE_SELECTED_PLACE) == null) {
+        style.addSource(GeoJsonSource(SOURCE_SELECTED_PLACE))
+        style.addLayer(
+            CircleLayer(LAYER_SELECTED_PLACE_HALO, SOURCE_SELECTED_PLACE).withProperties(
+                PropertyFactory.circleColor(AndroidColor.parseColor("#E53935")),
+                PropertyFactory.circleOpacity(0.28f),
+                PropertyFactory.circleRadius(20f)
+            )
+        )
+        style.addLayer(
+            CircleLayer(LAYER_SELECTED_PLACE, SOURCE_SELECTED_PLACE).withProperties(
+                PropertyFactory.circleColor(AndroidColor.parseColor("#E53935")),
+                PropertyFactory.circleRadius(9f),
+                PropertyFactory.circleStrokeWidth(3f),
+                PropertyFactory.circleStrokeColor(AndroidColor.WHITE)
+            )
+        )
+    }
     if (style.getSource(SOURCE_USER) == null) {
         style.addSource(GeoJsonSource(SOURCE_USER))
         style.addLayer(
@@ -1023,6 +1309,23 @@ private fun updateGeoJsonSources(style: Style, state: MapUiState) {
                 }
             }
             src.setGeoJson(FeatureCollection.fromFeatures(features))
+        } else {
+            src.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+        }
+    }
+    style.getSourceAs<GeoJsonSource>(SOURCE_ROUTE_PREVIEW)?.let { src ->
+        val geom = state.previewRoute?.geometry
+        if (geom != null && geom.size >= 2) {
+            val coords = geom.map { Point.fromLngLat(it.longitude, it.latitude) }
+            src.setGeoJson(Feature.fromGeometry(LineString.fromLngLats(coords)))
+        } else {
+            src.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+        }
+    }
+    style.getSourceAs<GeoJsonSource>(SOURCE_SELECTED_PLACE)?.let { src ->
+        val place = state.selectedPlace
+        if (place != null) {
+            src.setGeoJson(Feature.fromGeometry(Point.fromLngLat(place.point.longitude, place.point.latitude)))
         } else {
             src.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
         }

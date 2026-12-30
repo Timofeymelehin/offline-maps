@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.offlinemaps.core.contract.InstallProgress
 import com.offlinemaps.core.contract.LocationProvider
 import com.offlinemaps.core.contract.OfflineMapRepository
+import com.offlinemaps.core.contract.OfflineRouter
 import com.offlinemaps.core.contract.RecordingState
 import com.offlinemaps.core.contract.TrackRecorder
 import com.offlinemaps.core.contract.WearSyncTransport
@@ -21,6 +22,7 @@ import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.GnssStatusInfo
 import com.offlinemaps.core.model.LocationFix
 import com.offlinemaps.core.model.OfflineRegion
+import com.offlinemaps.core.model.OfflineRoute
 import com.offlinemaps.core.model.PowerProfile
 import com.offlinemaps.core.model.RegionStatus
 import com.offlinemaps.core.model.Waypoint
@@ -29,6 +31,7 @@ import com.offlinemaps.core.sync.SyncPacket
 import com.offlinemaps.data.location.LocationTrackingService
 import com.offlinemaps.phone.map.AreaDownloadEvent
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
+import com.offlinemaps.phone.places.MapPlace
 import com.offlinemaps.phone.traffic.TrafficConfig
 import com.offlinemaps.phone.traffic.TrafficPreferences
 import com.offlinemaps.phone.traffic.TrafficProviderMode
@@ -61,6 +64,9 @@ data class MapUiState(
     val trafficConfig: TrafficConfig = TrafficConfig(),
     val trafficTileUrl: String? = null,
     val trafficRefreshToken: Int = 0,
+    val selectedPlace: MapPlace? = null,
+    val visibleMapPlaces: List<MapPlace> = emptyList(),
+    val previewRoute: OfflineRoute? = null,
     val lastGpxMessage: String? = null,
     val followUser: Boolean = true,
     val recenterTrigger: Int = 0
@@ -72,6 +78,7 @@ class MapViewModel @Inject constructor(
     private val locationProvider: LocationProvider,
     private val trackRecorder: TrackRecorder,
     private val mapRepository: OfflineMapRepository,
+    private val offlineRouter: OfflineRouter,
     private val areaDownloader: MapLibreAreaDownloader,
     private val trafficPreferences: TrafficPreferences,
     private val wearSync: WearSyncTransport
@@ -382,6 +389,65 @@ class MapViewModel @Inject constructor(
 
     fun clearMessage() {
         _uiState.update { it.copy(lastGpxMessage = null) }
+    }
+
+    fun selectPlace(place: MapPlace) {
+        _uiState.update { it.copy(selectedPlace = place, previewRoute = null) }
+    }
+
+    fun clearSelectedPlace() {
+        _uiState.update { it.copy(selectedPlace = null, previewRoute = null) }
+    }
+
+    fun updateVisibleMapPlaces(places: List<MapPlace>) {
+        _uiState.update { it.copy(visibleMapPlaces = places) }
+    }
+
+    fun saveSelectedPlace() {
+        val place = _uiState.value.selectedPlace ?: return
+        if (place.isSavedWaypoint) {
+            _uiState.update { it.copy(lastGpxMessage = "Место «${place.name}» уже сохранено") }
+            return
+        }
+        viewModelScope.launch {
+            trackRecorder.addWaypoint(
+                name = place.name,
+                description = place.subtitle ?: place.categoryLabelRu,
+                point = place.point,
+                category = place.categoryKey.ifBlank { "poi" }
+            ).onSuccess { saved ->
+                _uiState.update {
+                    it.copy(
+                        selectedPlace = place.copy(isSavedWaypoint = true, waypointId = saved.id),
+                        lastGpxMessage = "Место «${place.name}» сохранено"
+                    )
+                }
+                wearSync.sendNearbyPois(_uiState.value.waypoints, place.point, radiusMeters = 5_000.0)
+            }
+        }
+    }
+
+    fun buildOfflineRouteTo(place: MapPlace) {
+        val origin = _uiState.value.currentLocation?.point
+        if (origin == null) {
+            _uiState.update { it.copy(lastGpxMessage = "Сначала дождитесь координат GPS для маршрута") }
+            return
+        }
+        viewModelScope.launch {
+            offlineRouter.calculateRoute(origin, place.point)
+                .onSuccess { route ->
+                    _uiState.update {
+                        it.copy(
+                            selectedPlace = place,
+                            previewRoute = route,
+                            lastGpxMessage = "Маршрут построен (${route.totalDistanceMeters.roundToInt()} м)"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(lastGpxMessage = "Ошибка маршрута: ${err.message}") }
+                }
+        }
     }
 
     private suspend fun pushFixToWatchIfConnected(fix: LocationFix) {
