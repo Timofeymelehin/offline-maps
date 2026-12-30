@@ -1,0 +1,305 @@
+package com.offlinemaps.phone.ui.map
+
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.offlinemaps.core.contract.InstallProgress
+import com.offlinemaps.core.contract.LocationProvider
+import com.offlinemaps.core.contract.OfflineMapRepository
+import com.offlinemaps.core.contract.RecordingState
+import com.offlinemaps.core.contract.TrackRecorder
+import com.offlinemaps.core.contract.WearSyncTransport
+import com.offlinemaps.core.model.BoundingBox
+import com.offlinemaps.core.model.GeoPoint
+import com.offlinemaps.core.model.GnssStatusInfo
+import com.offlinemaps.core.model.LocationFix
+import com.offlinemaps.core.model.OfflineRegion
+import com.offlinemaps.core.model.PowerProfile
+import com.offlinemaps.core.model.RegionStatus
+import com.offlinemaps.core.model.Waypoint
+import com.offlinemaps.core.sync.SyncConnectionState
+import com.offlinemaps.core.sync.SyncPacket
+import com.offlinemaps.data.location.LocationTrackingService
+import com.offlinemaps.phone.map.MapLibreAreaDownloader
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+import javax.inject.Inject
+import kotlin.math.roundToInt
+
+data class MapUiState(
+    val currentLocation: LocationFix? = null,
+    val gnssStatus: GnssStatusInfo = GnssStatusInfo.Disabled,
+    val recordingState: RecordingState = RecordingState.Idle,
+    val activeTrackPoints: List<GeoPoint> = emptyList(),
+    val waypoints: List<Waypoint> = emptyList(),
+    val activeRegion: OfflineRegion? = null,
+    val headingDegrees: Float = 0f,
+    val powerProfile: PowerProfile = PowerProfile.BALANCED,
+    val wearSyncState: SyncConnectionState = SyncConnectionState.DISCONNECTED,
+    val areaDownloadProgress: InstallProgress? = null,
+    val lastGpxMessage: String? = null,
+    val followUser: Boolean = true
+)
+
+@HiltViewModel
+class MapViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val locationProvider: LocationProvider,
+    private val trackRecorder: TrackRecorder,
+    private val mapRepository: OfflineMapRepository,
+    private val areaDownloader: MapLibreAreaDownloader,
+    private val wearSync: WearSyncTransport
+) : ViewModel(), SensorEventListener {
+
+    private val _uiState = MutableStateFlow(MapUiState())
+    val uiState: StateFlow<MapUiState> = _uiState.asStateFlow()
+
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val rotationSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    private val rotationMatrix = FloatArray(9)
+    private val orientationAngles = FloatArray(3)
+    private val syncSeq = AtomicLong(1L)
+
+    init {
+        viewModelScope.launch {
+            locationProvider.getLastKnownLocation()?.let { cached ->
+                _uiState.update { it.copy(currentLocation = cached) }
+            }
+        }
+        viewModelScope.launch {
+            locationProvider.gnssStatus.collect { status ->
+                _uiState.update { it.copy(gnssStatus = status) }
+            }
+        }
+        viewModelScope.launch {
+            locationProvider.currentPowerProfile.collect { profile ->
+                _uiState.update { it.copy(powerProfile = profile) }
+            }
+        }
+        viewModelScope.launch {
+            trackRecorder.recordingState.collect { rec ->
+                _uiState.update { it.copy(recordingState = rec) }
+            }
+        }
+        viewModelScope.launch {
+            trackRecorder.observeActiveTrackPoints().collect { pts ->
+                _uiState.update { it.copy(activeTrackPoints = pts) }
+            }
+        }
+        viewModelScope.launch {
+            trackRecorder.observeWaypoints().collect { wpts ->
+                _uiState.update { it.copy(waypoints = wpts) }
+            }
+        }
+        viewModelScope.launch {
+            mapRepository.observeRegions().collect { regions ->
+                val installed = regions.firstOrNull { it.status == RegionStatus.INSTALLED }
+                _uiState.update { it.copy(activeRegion = installed) }
+            }
+        }
+        viewModelScope.launch {
+            wearSync.connectionState.collect { syncState ->
+                _uiState.update { it.copy(wearSyncState = syncState) }
+            }
+        }
+        viewModelScope.launch {
+            wearSync.incomingPackets.collect { packet ->
+                if (packet is SyncPacket.ControlCommandPacket) {
+                    handleWatchCommand(packet.command)
+                }
+            }
+        }
+        viewModelScope.launch {
+            locationProvider.locationUpdates().collect { fix ->
+                _uiState.update { it.copy(currentLocation = fix) }
+                pushFixToWatchIfConnected(fix)
+            }
+        }
+
+        rotationSensor?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
+    }
+
+    fun downloadVisibleArea(
+        regionName: String,
+        bounds: BoundingBox,
+        maxZoom: Double
+    ) {
+        viewModelScope.launch {
+            areaDownloader.downloadArea(
+                regionName = regionName,
+                bounds = bounds,
+                minZoom = (maxZoom - 5.0).coerceAtLeast(6.0),
+                maxZoom = maxZoom
+            ).collect { progress ->
+                when (progress.phase) {
+                    InstallProgress.Phase.COMPLETED -> {
+                        _uiState.update {
+                            it.copy(
+                                areaDownloadProgress = null,
+                                lastGpxMessage = "Область «$regionName» сохранена для офлайна"
+                            )
+                        }
+                    }
+                    InstallProgress.Phase.FAILED -> {
+                        _uiState.update {
+                            it.copy(
+                                areaDownloadProgress = null,
+                                lastGpxMessage = "Ошибка загрузки области: ${progress.errorMessage}"
+                            )
+                        }
+                    }
+                    else -> {
+                        _uiState.update { it.copy(areaDownloadProgress = progress) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun startRecording() {
+        viewModelScope.launch {
+            val name = "Трек ${System.currentTimeMillis() / 1000}"
+            trackRecorder.startRecording(name)
+            LocationTrackingService.start(context)
+        }
+    }
+
+    fun togglePauseRecording() {
+        viewModelScope.launch {
+            val current = _uiState.value.recordingState
+            if (current is RecordingState.Recording) {
+                if (current.isPaused) trackRecorder.resumeRecording()
+                else trackRecorder.pauseRecording()
+            }
+        }
+    }
+
+    fun stopRecording() {
+        viewModelScope.launch {
+            trackRecorder.stopRecording().onSuccess { track ->
+                LocationTrackingService.stop(context)
+                _uiState.update {
+                    it.copy(lastGpxMessage = "Сохранён трек «${track.name}» (${track.pointCount} точек)")
+                }
+                if (_uiState.value.wearSyncState == SyncConnectionState.CONNECTED_BLUETOOTH) {
+                    wearSync.sendCompressedTrack(track)
+                }
+            }
+        }
+    }
+
+    fun addWaypointAtCurrentLocation() {
+        val fix = _uiState.value.currentLocation ?: return
+        viewModelScope.launch {
+            val num = _uiState.value.waypoints.size + 1
+            trackRecorder.addWaypoint(
+                name = "Точка #$num",
+                description = "Отмечена автономно (±${fix.accuracyMeters.roundToInt()} м)",
+                point = fix.point
+            ).onSuccess {
+                _uiState.update { state -> state.copy(lastGpxMessage = "Путевая точка #$num сохранена") }
+                wearSync.sendNearbyPois(_uiState.value.waypoints, fix.point, radiusMeters = 5_000.0)
+            }
+        }
+    }
+
+    fun exportLastTrackToGpx() {
+        viewModelScope.launch {
+            val activeId = (_uiState.value.recordingState as? RecordingState.Recording)?.trackId
+            if (activeId == null) {
+                _uiState.update { it.copy(lastGpxMessage = "Сначала начните запись трека") }
+                return@launch
+            }
+            trackRecorder.exportTrackToGpx(activeId)
+                .onSuccess { xml ->
+                    _uiState.update { it.copy(lastGpxMessage = "GPX готов (${xml.length} байт)") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(lastGpxMessage = "Ошибка экспорта: ${err.message}") }
+                }
+        }
+    }
+
+    fun cyclePowerProfile() {
+        val next = when (_uiState.value.powerProfile) {
+            PowerProfile.HIGH_ACCURACY -> PowerProfile.BALANCED
+            PowerProfile.BALANCED -> PowerProfile.POWER_SAVER
+            PowerProfile.POWER_SAVER -> PowerProfile.STATIONARY
+            PowerProfile.STATIONARY -> PowerProfile.HIGH_ACCURACY
+        }
+        locationProvider.updatePowerProfile(next)
+    }
+
+    fun toggleFollowUser() {
+        _uiState.update { it.copy(followUser = !it.followUser) }
+    }
+
+    fun clearMessage() {
+        _uiState.update { it.copy(lastGpxMessage = null) }
+    }
+
+    private suspend fun pushFixToWatchIfConnected(fix: LocationFix) {
+        if (_uiState.value.wearSyncState != SyncConnectionState.CONNECTED_BLUETOOTH) return
+        val rec = _uiState.value.recordingState as? RecordingState.Recording
+        val packet = SyncPacket.LocationDeltaPacket(
+            sequenceId = syncSeq.incrementAndGet(),
+            timestampMs = fix.timestampMs,
+            latitudeE6 = (fix.point.latitude * 1_000_000.0).toLong(),
+            longitudeE6 = (fix.point.longitude * 1_000_000.0).toLong(),
+            isDelta = false,
+            altitudeMeters = fix.point.altitudeMeters?.roundToInt(),
+            accuracyDecimeters = (fix.accuracyMeters * 10f).roundToInt(),
+            speedCms = fix.speedMps?.let { (it * 100f).roundToInt() },
+            bearingDegrees = fix.bearingDegrees?.roundToInt(),
+            isRecording = rec != null && !rec.isPaused,
+            totalDistanceMeters = rec?.distanceMeters?.roundToInt() ?: 0
+        )
+        wearSync.sendPacket(packet)
+    }
+
+    private fun handleWatchCommand(command: SyncPacket.ControlCommandPacket.Command) {
+        when (command) {
+            SyncPacket.ControlCommandPacket.Command.START_RECORDING -> startRecording()
+            SyncPacket.ControlCommandPacket.Command.PAUSE_RECORDING -> togglePauseRecording()
+            SyncPacket.ControlCommandPacket.Command.RESUME_RECORDING -> togglePauseRecording()
+            SyncPacket.ControlCommandPacket.Command.STOP_RECORDING -> stopRecording()
+            SyncPacket.ControlCommandPacket.Command.ADD_WAYPOINT_HERE -> addWaypointAtCurrentLocation()
+            SyncPacket.ControlCommandPacket.Command.REQUEST_SYNC_SNAPSHOT -> {
+                _uiState.value.currentLocation?.let { fix ->
+                    viewModelScope.launch {
+                        pushFixToWatchIfConnected(fix)
+                        wearSync.sendNearbyPois(_uiState.value.waypoints, fix.point, 5_000.0)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onSensorChanged(event: SensorEvent) {
+        if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
+            SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
+            SensorManager.getOrientation(rotationMatrix, orientationAngles)
+            val azimuthDeg = ((Math.toDegrees(orientationAngles[0].toDouble()) + 360.0) % 360.0).toFloat()
+            _uiState.update { it.copy(headingDegrees = azimuthDeg) }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+    override fun onCleared() {
+        sensorManager.unregisterListener(this)
+        super.onCleared()
+    }
+}
