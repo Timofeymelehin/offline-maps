@@ -38,13 +38,13 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Pure GNSS LocationProvider built directly on Android [LocationManager].
+ * Autonomous GNSS-first LocationProvider built directly on Android [LocationManager].
  *
- * Strictly avoids NETWORK_PROVIDER and cellular/Wi-Fi triangulation so behavior is identical
- * in airplane mode and deep backcountry without internet.
- *
- * Uses minDistance = 0f so stationary users get their first fix immediately upon locking 4+
- * satellites; track recording distance deduplication lives in TrackRecorderImpl.
+ * Uses `GPS_PROVIDER` as the primary source (100% offline in airplane mode).
+ * Before the first GNSS lock (e.g., cold start or indoors), also accepts fresh cached/fallback
+ * fixes from AOSP `FUSED_PROVIDER` (Android 12+) and `PASSIVE_PROVIDER` so the user sees their
+ * position immediately while GNSS satellites acquire. Once GNSS locks, GNSS fixes take strict
+ * priority.
  */
 @Singleton
 class AndroidGnssLocationProvider @Inject constructor(
@@ -65,7 +65,9 @@ class AndroidGnssLocationProvider @Inject constructor(
     override val currentPowerProfile: StateFlow<PowerProfile> = _currentPowerProfile.asStateFlow()
 
     @Volatile
-    private var lastFixTimestampMs: Long? = null
+    private var lastGnssFixTimestampMs: Long? = null
+    @Volatile
+    private var lastAnyFixTimestampMs: Long? = null
     @Volatile
     private var satellitesVisible: Int = 0
     @Volatile
@@ -79,36 +81,48 @@ class AndroidGnssLocationProvider @Inject constructor(
 
     @SuppressLint("MissingPermission")
     override suspend fun getLastKnownLocation(): LocationFix? {
-        val cached = lastLocationDao.getLastLocation()?.let { entity ->
-            LocationFix(
-                point = GeoPoint(entity.latitude, entity.longitude, entity.altitudeMeters),
-                accuracyMeters = entity.accuracyMeters,
-                bearingDegrees = entity.bearingDegrees,
-                speedMps = entity.speedMps,
-                timestampMs = entity.timestampMs,
-                provider = entity.provider,
-                satellitesUsed = entity.satellitesUsed,
-                isStale = true,
-                isFiltered = true
+        val candidates = mutableListOf<LocationFix>()
+
+        lastLocationDao.getLastLocation()?.let { entity ->
+            candidates.add(
+                LocationFix(
+                    point = GeoPoint(entity.latitude, entity.longitude, entity.altitudeMeters),
+                    accuracyMeters = entity.accuracyMeters,
+                    bearingDegrees = entity.bearingDegrees,
+                    speedMps = entity.speedMps,
+                    timestampMs = entity.timestampMs,
+                    provider = entity.provider,
+                    satellitesUsed = entity.satellitesUsed,
+                    isStale = true,
+                    isFiltered = true
+                )
             )
         }
 
-        // Compare with OS GPS cached fix (never NETWORK_PROVIDER).
-        val osGps = runCatching {
-            locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-        }.getOrNull()?.toLocationFix(satellitesUsed = 0, isStale = true)
-
-        return when {
-            cached == null -> osGps
-            osGps == null -> cached
-            osGps.timestampMs >= cached.timestampMs -> osGps
-            else -> cached
+        val providers = buildList {
+            add(LocationManager.GPS_PROVIDER)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(LocationManager.FUSED_PROVIDER)
+            }
+            add(LocationManager.PASSIVE_PROVIDER)
         }
+
+        for (p in providers) {
+            runCatching { locationManager.getLastKnownLocation(p) }
+                .getOrNull()
+                ?.let { loc -> candidates.add(loc.toLocationFix(satellitesUsed = 0, isStale = true)) }
+        }
+
+        return candidates.maxByOrNull { it.timestampMs }
     }
 
     @SuppressLint("MissingPermission")
     override fun locationUpdates(profile: PowerProfile): Flow<LocationFix> = callbackFlow {
-        if (!locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+        val hasGps = runCatching { locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)
+        val hasFused = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
+
+        if (!hasGps && !hasFused) {
             _gnssStatus.value = GnssStatusInfo.Disabled
             getLastKnownLocation()?.let { trySend(it) }
             awaitClose { }
@@ -117,16 +131,18 @@ class AndroidGnssLocationProvider @Inject constructor(
 
         filter.reset()
         startedAtMs = SystemClock.elapsedRealtime()
-        lastFixTimestampMs = null
+        lastGnssFixTimestampMs = null
+        lastAnyFixTimestampMs = null
         _gnssStatus.value = GnssStatusInfo.ColdStart(elapsedMs = 0L)
 
-        // Immediately emit cached position (marked stale) so UI shows an anchor during cold start.
+        // Immediately emit freshest cached position so UI can center and show a dot right away.
         launch(Dispatchers.IO) {
             getLastKnownLocation()?.let { trySend(it) }
         }
 
         val mainHandler = Handler(Looper.getMainLooper())
-        val currentLocCancel = CancellationSignal()
+        val currentGpsCancel = CancellationSignal()
+        val currentFusedCancel = CancellationSignal()
 
         val gnssCallback = object : GnssStatus.Callback() {
             override fun onSatelliteStatusChanged(status: GnssStatus) {
@@ -139,7 +155,7 @@ class AndroidGnssLocationProvider @Inject constructor(
                 satellitesVisible = visible
                 satellitesUsed = used
 
-                if (lastFixTimestampMs == null) {
+                if (lastGnssFixTimestampMs == null) {
                     val elapsed = SystemClock.elapsedRealtime() - startedAtMs
                     _gnssStatus.value = if (used > 0 || visible >= 4) {
                         GnssStatusInfo.Acquiring(visible, used)
@@ -150,14 +166,27 @@ class AndroidGnssLocationProvider @Inject constructor(
             }
         }
 
-        fun acceptFix(location: Location) {
-            val raw = location.toLocationFix(satellitesUsed = satellitesUsed, isStale = false)
+        fun acceptFix(location: Location, isPrimaryGnss: Boolean) {
+            // Once primary GNSS has locked, ignore secondary fallback fixes so position stays pure GNSS.
+            if (!isPrimaryGnss && lastGnssFixTimestampMs != null) {
+                val gnssAge = System.currentTimeMillis() - (lastGnssFixTimestampMs ?: 0L)
+                if (gnssAge < SIGNAL_LOST_TIMEOUT_MS) return
+            }
+
+            val raw = location.toLocationFix(
+                satellitesUsed = if (isPrimaryGnss) satellitesUsed else 0,
+                isStale = false
+            )
             val filtered = filter.process(raw) ?: raw.copy(isFiltered = false)
 
-            lastFixTimestampMs = filtered.timestampMs
+            if (isPrimaryGnss) {
+                lastGnssFixTimestampMs = filtered.timestampMs
+            }
+            lastAnyFixTimestampMs = filtered.timestampMs
+
             _gnssStatus.value = GnssStatusInfo.Locked(
                 satellitesVisible = satellitesVisible,
-                satellitesUsed = satellitesUsed,
+                satellitesUsed = if (isPrimaryGnss) satellitesUsed else 0,
                 accuracyMeters = filtered.accuracyMeters
             )
 
@@ -168,12 +197,12 @@ class AndroidGnssLocationProvider @Inject constructor(
         }
 
         val gpsListener = object : LocationListener {
-            override fun onLocationChanged(location: Location) = acceptFix(location)
+            override fun onLocationChanged(location: Location) = acceptFix(location, isPrimaryGnss = true)
 
             override fun onProviderDisabled(provider: String) {
                 if (provider == LocationManager.GPS_PROVIDER) {
                     filter.reset()
-                    _gnssStatus.value = GnssStatusInfo.Disabled
+                    if (!hasFused) _gnssStatus.value = GnssStatusInfo.Disabled
                 }
             }
 
@@ -188,13 +217,10 @@ class AndroidGnssLocationProvider @Inject constructor(
             override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
         }
 
-        // Passive listener only assists before the first GNSS fix (picks up cached OS GPS fixes
-        // triggered by system/other apps without enabling cellular/Wi-Fi triangulation).
-        val passiveListener = object : LocationListener {
+        val fallbackListener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
-                if (lastFixTimestampMs == null && location.provider == LocationManager.GPS_PROVIDER) {
-                    acceptFix(location)
-                }
+                val isGps = location.provider == LocationManager.GPS_PROVIDER
+                acceptFix(location, isPrimaryGnss = isGps)
             }
 
             @Deprecated("Deprecated in Android Q")
@@ -205,7 +231,7 @@ class AndroidGnssLocationProvider @Inject constructor(
             while (isActive) {
                 delay(5_000L)
                 val now = System.currentTimeMillis()
-                val lastFix = lastFixTimestampMs
+                val lastFix = lastAnyFixTimestampMs
                 if (lastFix == null) {
                     val elapsed = SystemClock.elapsedRealtime() - startedAtMs
                     if (elapsed > COLD_START_TIMEOUT_MS) {
@@ -232,39 +258,61 @@ class AndroidGnssLocationProvider @Inject constructor(
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                locationManager.registerGnssStatusCallback(context.mainExecutor, gnssCallback)
-                // Kick off an immediate single-shot GNSS fix request to speed up cold start.
-                runCatching {
-                    locationManager.getCurrentLocation(
-                        LocationManager.GPS_PROVIDER,
-                        currentLocCancel,
-                        context.mainExecutor
-                    ) { loc ->
-                        if (loc != null && lastFixTimestampMs == null) {
-                            acceptFix(loc)
+                if (hasGps) {
+                    locationManager.registerGnssStatusCallback(context.mainExecutor, gnssCallback)
+                    runCatching {
+                        locationManager.getCurrentLocation(
+                            LocationManager.GPS_PROVIDER,
+                            currentGpsCancel,
+                            context.mainExecutor
+                        ) { loc ->
+                            if (loc != null) acceptFix(loc, isPrimaryGnss = true)
                         }
                     }
                 }
-            } else {
+            } else if (hasGps) {
                 @Suppress("DEPRECATION")
                 locationManager.registerGnssStatusCallback(gnssCallback, mainHandler)
             }
 
-            // minDistance = 0f guarantees stationary fixes arrive as soon as satellites lock.
-            locationManager.requestLocationUpdates(
-                LocationManager.GPS_PROVIDER,
-                profile.minTimeMs.coerceAtMost(2_000L),
-                0f,
-                gpsListener,
-                mainHandler.looper
-            )
+            if (hasGps) {
+                locationManager.requestLocationUpdates(
+                    LocationManager.GPS_PROVIDER,
+                    profile.minTimeMs.coerceAtMost(2_000L),
+                    0f,
+                    gpsListener,
+                    mainHandler.looper
+                )
+            }
+
+            // AOSP FUSED_PROVIDER fallback (Android 12+) gives instant indoor fix while waiting for GNSS.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hasFused) {
+                runCatching {
+                    locationManager.getCurrentLocation(
+                        LocationManager.FUSED_PROVIDER,
+                        currentFusedCancel,
+                        context.mainExecutor
+                    ) { loc ->
+                        if (loc != null && lastGnssFixTimestampMs == null) {
+                            acceptFix(loc, isPrimaryGnss = loc.provider == LocationManager.GPS_PROVIDER)
+                        }
+                    }
+                    locationManager.requestLocationUpdates(
+                        LocationManager.FUSED_PROVIDER,
+                        3_000L,
+                        0f,
+                        fallbackListener,
+                        mainHandler.looper
+                    )
+                }
+            }
 
             runCatching {
                 locationManager.requestLocationUpdates(
                     LocationManager.PASSIVE_PROVIDER,
                     1_000L,
                     0f,
-                    passiveListener,
+                    fallbackListener,
                     mainHandler.looper
                 )
             }
@@ -274,10 +322,11 @@ class AndroidGnssLocationProvider @Inject constructor(
         }
 
         awaitClose {
-            currentLocCancel.cancel()
+            currentGpsCancel.cancel()
+            currentFusedCancel.cancel()
             watchdogJob.cancel()
             runCatching { locationManager.removeUpdates(gpsListener) }
-            runCatching { locationManager.removeUpdates(passiveListener) }
+            runCatching { locationManager.removeUpdates(fallbackListener) }
             runCatching { locationManager.unregisterGnssStatusCallback(gnssCallback) }
         }
     }

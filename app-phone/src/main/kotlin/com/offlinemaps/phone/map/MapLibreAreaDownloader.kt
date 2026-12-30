@@ -9,9 +9,17 @@ import com.offlinemaps.core.model.OfflineRegion
 import com.offlinemaps.core.model.RegionStatus
 import com.offlinemaps.core.model.TileFormat
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.geometry.LatLngBounds
@@ -25,23 +33,64 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Downloads vector tiles for an arbitrary bounding box (visible area or RF catalog region)
- * directly via MapLibre OfflineManager using free OpenFreeMap Liberty tiles.
+ * Pure guard preventing MapLibre's premature `isComplete()` trap.
+ *
+ * In MapLibre Android 11.5.2, `OfflineRegionStatus.isComplete()` simply evaluates
+ * `completedResourceCount >= requiredResourceCount` — returning `true` on initial `0/0`
+ * or `1/1` callbacks before TileJSON has been parsed and `isRequiredResourceCountPrecise` is true!
+ */
+object OfflineDownloadCompletionGuard {
+    fun isTrulyComplete(
+        isComplete: Boolean,
+        isRequiredResourceCountPrecise: Boolean,
+        requiredResourceCount: Long,
+        completedResourceCount: Long,
+        completedTileCount: Long
+    ): Boolean {
+        if (!isRequiredResourceCountPrecise) return false
+        if (requiredResourceCount <= 0L) return false
+        if (!isComplete || completedResourceCount < requiredResourceCount) return false
+        return completedTileCount >= 0L && completedResourceCount > 0L
+    }
+}
+
+sealed interface AreaDownloadEvent {
+    data class Completed(val regionId: String, val regionName: String, val sizeBytes: Long) : AreaDownloadEvent
+    data class Failed(val regionId: String, val regionName: String, val error: String) : AreaDownloadEvent
+    data class Cancelled(val regionId: String, val regionName: String) : AreaDownloadEvent
+}
+
+/**
+ * Singleton manager for MapLibre OfflineManager downloads.
+ * Runs on an application-scoped Main dispatcher so switching Compose tabs NEVER cancels active
+ * region downloads.
  */
 @Singleton
 class MapLibreAreaDownloader @Inject constructor(
     @ApplicationContext private val context: Context,
     private val mapRepository: OfflineMapRepository
 ) {
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     private val offlineManager: OfflineManager by lazy {
         OfflineManager.getInstance(context).apply {
             setOfflineMapboxTileCountLimit(100_000L)
         }
     }
 
-    private val activeRegions = ConcurrentHashMap<String, MapLibreOfflineRegion>()
+    private val activeNativeRegions = ConcurrentHashMap<String, MapLibreOfflineRegion>()
 
-    fun downloadArea(
+    private val _activeDownloads = MutableStateFlow<Map<String, InstallProgress>>(emptyMap())
+    val activeDownloads: StateFlow<Map<String, InstallProgress>> = _activeDownloads.asStateFlow()
+
+    private val _events = MutableSharedFlow<AreaDownloadEvent>(
+        replay = 0,
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val events: SharedFlow<AreaDownloadEvent> = _events.asSharedFlow()
+
+    fun startAreaDownload(
         regionName: String,
         bounds: BoundingBox,
         minZoom: Double = 6.0,
@@ -49,158 +98,217 @@ class MapLibreAreaDownloader @Inject constructor(
         pixelRatio: Float = context.resources.displayMetrics.density,
         styleUrl: String = DEFAULT_STYLE_URL,
         existingRegionId: String? = null
-    ): Flow<InstallProgress> = callbackFlow {
+    ) {
         val cleanName = regionName.trim().ifBlank { "Область ${System.currentTimeMillis() / 1000}" }
         val regionId = existingRegionId
             ?: ("ml_" + cleanName.lowercase().replace(Regex("[^a-z0-9_-]"), "_")
                 .trim('_')
                 .ifBlank { (System.currentTimeMillis() / 1000).toString() })
 
-        trySend(InstallProgress(regionId, 0L, 1L, InstallProgress.Phase.PREPARING))
+        if (_activeDownloads.value.containsKey(regionId)) return
 
-        val latLngBounds = LatLngBounds.Builder()
-            .include(LatLng(bounds.maxLat, bounds.maxLon))
-            .include(LatLng(bounds.minLat, bounds.minLon))
-            .build()
+        val estimatedTiles = RussianRegionsCatalog.estimateTileCount(
+            bounds = bounds,
+            minZoom = minZoom.toInt(),
+            maxZoom = maxZoom.toInt()
+        ).coerceAtLeast(1L)
 
-        val definition = OfflineTilePyramidRegionDefinition(
-            styleUrl,
-            latLngBounds,
-            minZoom,
-            maxZoom,
-            pixelRatio
-        )
-        val metadata = cleanName.encodeToByteArray()
+        _activeDownloads.update {
+            it + (regionId to InstallProgress(regionId, 0L, estimatedTiles, InstallProgress.Phase.PREPARING))
+        }
 
-        offlineManager.createOfflineRegion(
-            definition,
-            metadata,
-            object : OfflineManager.CreateOfflineRegionCallback {
-                override fun onCreate(region: MapLibreOfflineRegion) {
-                    activeRegions[regionId] = region
-                    region.setObserver(object : MapLibreOfflineRegion.OfflineRegionObserver {
-                        override fun onStatusChanged(status: OfflineRegionStatus) {
-                            val required = status.requiredResourceCount.coerceAtLeast(1L)
-                            val completed = status.completedResourceCount
-                            if (status.isComplete) {
-                                region.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
-                                activeRegions.remove(regionId)
-                                launch {
-                                    mapRepository.registerOfflineRegion(
-                                        OfflineRegion(
-                                            id = regionId,
-                                            name = cleanName,
-                                            bounds = bounds,
-                                            sizeBytes = status.completedResourceSize,
-                                            downloadedBytes = status.completedResourceSize,
-                                            minZoom = minZoom.toInt(),
-                                            maxZoom = maxZoom.toInt(),
-                                            format = TileFormat.MAPLIBRE_OFFLINE,
-                                            status = RegionStatus.INSTALLED,
-                                            styleUrl = styleUrl,
-                                            updatedAtMs = System.currentTimeMillis()
-                                        )
-                                    )
-                                    trySend(
-                                        InstallProgress(
-                                            regionId = regionId,
-                                            bytesProcessed = status.completedResourceSize,
-                                            totalBytes = status.completedResourceSize,
-                                            phase = InstallProgress.Phase.COMPLETED
-                                        )
-                                    )
-                                    close()
+        mainScope.launch(Dispatchers.IO) {
+            mapRepository.registerOfflineRegion(
+                OfflineRegion(
+                    id = regionId,
+                    name = cleanName,
+                    bounds = bounds,
+                    sizeBytes = estimatedTiles * 25_000L,
+                    downloadedBytes = 0L,
+                    minZoom = minZoom.toInt(),
+                    maxZoom = maxZoom.toInt(),
+                    format = TileFormat.MAPLIBRE_OFFLINE,
+                    status = RegionStatus.DOWNLOADING,
+                    styleUrl = styleUrl,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+        }
+
+        mainScope.launch(Dispatchers.Main.immediate) {
+            val latLngBounds = LatLngBounds.Builder()
+                .include(LatLng(bounds.maxLat, bounds.maxLon))
+                .include(LatLng(bounds.minLat, bounds.minLon))
+                .build()
+
+            val definition = OfflineTilePyramidRegionDefinition(
+                styleUrl,
+                latLngBounds,
+                minZoom,
+                maxZoom,
+                pixelRatio
+            )
+            val metadata = cleanName.encodeToByteArray()
+
+            offlineManager.createOfflineRegion(
+                definition,
+                metadata,
+                object : OfflineManager.CreateOfflineRegionCallback {
+                    override fun onCreate(region: MapLibreOfflineRegion) {
+                        activeNativeRegions[regionId] = region
+                        region.setObserver(object : MapLibreOfflineRegion.OfflineRegionObserver {
+                            override fun onStatusChanged(status: OfflineRegionStatus) {
+                                val required = if (status.isRequiredResourceCountPrecise && status.requiredResourceCount > 0L) {
+                                    status.requiredResourceCount
+                                } else {
+                                    maxOf(estimatedTiles, status.requiredResourceCount, 1L)
                                 }
-                            } else {
-                                trySend(
-                                    InstallProgress(
-                                        regionId = regionId,
-                                        bytesProcessed = completed,
-                                        totalBytes = required,
-                                        phase = InstallProgress.Phase.COPYING
+                                val completed = status.completedResourceCount
+
+                                val trulyComplete = OfflineDownloadCompletionGuard.isTrulyComplete(
+                                    isComplete = status.isComplete,
+                                    isRequiredResourceCountPrecise = status.isRequiredResourceCountPrecise,
+                                    requiredResourceCount = status.requiredResourceCount,
+                                    completedResourceCount = status.completedResourceCount,
+                                    completedTileCount = status.completedTileCount
+                                )
+
+                                if (trulyComplete) {
+                                    region.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
+                                    activeNativeRegions.remove(regionId)
+                                    _activeDownloads.update { it - regionId }
+
+                                    mainScope.launch(Dispatchers.IO) {
+                                        mapRepository.registerOfflineRegion(
+                                            OfflineRegion(
+                                                id = regionId,
+                                                name = cleanName,
+                                                bounds = bounds,
+                                                sizeBytes = status.completedResourceSize,
+                                                downloadedBytes = status.completedResourceSize,
+                                                minZoom = minZoom.toInt(),
+                                                maxZoom = maxZoom.toInt(),
+                                                format = TileFormat.MAPLIBRE_OFFLINE,
+                                                status = RegionStatus.INSTALLED,
+                                                styleUrl = styleUrl,
+                                                updatedAtMs = System.currentTimeMillis()
+                                            )
+                                        )
+                                    }
+                                    _events.tryEmit(
+                                        AreaDownloadEvent.Completed(
+                                            regionId = regionId,
+                                            regionName = cleanName,
+                                            sizeBytes = status.completedResourceSize
+                                        )
+                                    )
+                                } else {
+                                    _activeDownloads.update {
+                                        it + (regionId to InstallProgress(
+                                            regionId = regionId,
+                                            bytesProcessed = completed,
+                                            totalBytes = required,
+                                            phase = InstallProgress.Phase.COPYING
+                                        ))
+                                    }
+                                }
+                            }
+
+                            override fun onError(error: OfflineRegionError) {
+                                val msg = error.message.ifBlank { error.reason }
+                                activeNativeRegions.remove(regionId)
+                                _activeDownloads.update { it - regionId }
+                                resetRegionStatusToAvailable(regionId, cleanName, bounds, minZoom, maxZoom, styleUrl)
+                                _events.tryEmit(AreaDownloadEvent.Failed(regionId, cleanName, msg))
+                            }
+
+                            override fun mapboxTileCountLimitExceeded(limit: Long) {
+                                activeNativeRegions.remove(regionId)
+                                _activeDownloads.update { it - regionId }
+                                resetRegionStatusToAvailable(regionId, cleanName, bounds, minZoom, maxZoom, styleUrl)
+                                _events.tryEmit(
+                                    AreaDownloadEvent.Failed(
+                                        regionId,
+                                        cleanName,
+                                        "Превышен лимит тайлов ($limit) — уменьшите масштаб или область"
                                     )
                                 )
                             }
-                        }
+                        })
+                        region.setDownloadState(MapLibreOfflineRegion.STATE_ACTIVE)
+                    }
 
-                        override fun onError(error: OfflineRegionError) {
-                            activeRegions.remove(regionId)
-                            trySend(
-                                InstallProgress(
-                                    regionId = regionId,
-                                    bytesProcessed = 0L,
-                                    totalBytes = 0L,
-                                    phase = InstallProgress.Phase.FAILED,
-                                    errorMessage = error.message
-                                )
-                            )
-                            close()
-                        }
-
-                        override fun mapboxTileCountLimitExceeded(limit: Long) {
-                            activeRegions.remove(regionId)
-                            trySend(
-                                InstallProgress(
-                                    regionId = regionId,
-                                    bytesProcessed = 0L,
-                                    totalBytes = 0L,
-                                    phase = InstallProgress.Phase.FAILED,
-                                    errorMessage = "Превышен лимит тайлов ($limit) — уменьшите масштаб или область"
-                                )
-                            )
-                            close()
-                        }
-                    })
-                    region.setDownloadState(MapLibreOfflineRegion.STATE_ACTIVE)
+                    override fun onError(error: String) {
+                        activeNativeRegions.remove(regionId)
+                        _activeDownloads.update { it - regionId }
+                        resetRegionStatusToAvailable(regionId, cleanName, bounds, minZoom, maxZoom, styleUrl)
+                        _events.tryEmit(AreaDownloadEvent.Failed(regionId, cleanName, error))
+                    }
                 }
-
-                override fun onError(error: String) {
-                    activeRegions.remove(regionId)
-                    trySend(
-                        InstallProgress(
-                            regionId = regionId,
-                            bytesProcessed = 0L,
-                            totalBytes = 0L,
-                            phase = InstallProgress.Phase.FAILED,
-                            errorMessage = error
-                        )
-                    )
-                    close()
-                }
-            }
-        )
-
-        awaitClose {
-            activeRegions.remove(regionId)?.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
+            )
         }
     }
 
-    fun cancelAreaDownload(regionId: String) {
-        activeRegions.remove(regionId)?.let { region ->
-            region.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
-            region.delete(object : MapLibreOfflineRegion.OfflineRegionDeleteCallback {
-                override fun onDelete() = Unit
+    fun cancelAreaDownload(regionId: String, regionName: String = regionId) {
+        mainScope.launch(Dispatchers.Main.immediate) {
+            activeNativeRegions.remove(regionId)?.let { region ->
+                region.setDownloadState(MapLibreOfflineRegion.STATE_INACTIVE)
+                region.delete(object : MapLibreOfflineRegion.OfflineRegionDeleteCallback {
+                    override fun onDelete() = Unit
+                    override fun onError(error: String) = Unit
+                })
+            }
+            _activeDownloads.update { it - regionId }
+            _events.tryEmit(AreaDownloadEvent.Cancelled(regionId, regionName))
+        }
+    }
+
+    fun deleteMapLibreRegion(regionName: String) {
+        mainScope.launch(Dispatchers.Main.immediate) {
+            offlineManager.listOfflineRegions(object : OfflineManager.ListOfflineRegionsCallback {
+                override fun onList(offlineRegions: Array<MapLibreOfflineRegion>?) {
+                    val matches = offlineRegions?.filter { region ->
+                        runCatching { region.metadata.decodeToString() }.getOrNull() == regionName
+                    }.orEmpty()
+                    matches.forEach { match ->
+                        match.delete(object : MapLibreOfflineRegion.OfflineRegionDeleteCallback {
+                            override fun onDelete() = Unit
+                            override fun onError(error: String) = Unit
+                        })
+                    }
+                }
+
                 override fun onError(error: String) = Unit
             })
         }
     }
 
-    fun deleteMapLibreRegion(regionName: String) {
-        offlineManager.listOfflineRegions(object : OfflineManager.ListOfflineRegionsCallback {
-            override fun onList(offlineRegions: Array<MapLibreOfflineRegion>?) {
-                val matches = offlineRegions?.filter { region ->
-                    runCatching { region.metadata.decodeToString() }.getOrNull() == regionName
-                }.orEmpty()
-                matches.forEach { match ->
-                    match.delete(object : MapLibreOfflineRegion.OfflineRegionDeleteCallback {
-                        override fun onDelete() = Unit
-                        override fun onError(error: String) = Unit
-                    })
-                }
-            }
-
-            override fun onError(error: String) = Unit
-        })
+    private fun resetRegionStatusToAvailable(
+        regionId: String,
+        regionName: String,
+        bounds: BoundingBox,
+        minZoom: Double,
+        maxZoom: Double,
+        styleUrl: String
+    ) {
+        mainScope.launch(Dispatchers.IO) {
+            val est = RussianRegionsCatalog.estimateTileCount(bounds, minZoom.toInt(), maxZoom.toInt())
+            mapRepository.registerOfflineRegion(
+                OfflineRegion(
+                    id = regionId,
+                    name = regionName,
+                    bounds = bounds,
+                    sizeBytes = est * 25_000L,
+                    downloadedBytes = 0L,
+                    minZoom = minZoom.toInt(),
+                    maxZoom = maxZoom.toInt(),
+                    format = TileFormat.MAPLIBRE_OFFLINE,
+                    status = RegionStatus.AVAILABLE,
+                    styleUrl = styleUrl,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+        }
     }
 
     companion object {

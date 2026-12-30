@@ -10,6 +10,7 @@ import com.offlinemaps.core.contract.OfflineMapRepository
 import com.offlinemaps.core.model.OfflineRegion
 import com.offlinemaps.core.model.RegionStatus
 import com.offlinemaps.core.model.TileFormat
+import com.offlinemaps.phone.map.AreaDownloadEvent
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -17,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -40,6 +42,7 @@ class RegionsViewModel @Inject constructor(
     private val areaDownloader: MapLibreAreaDownloader
 ) : ViewModel() {
 
+    private val httpDownloads = MutableStateFlow<Map<String, InstallProgress>>(emptyMap())
     private val _uiState = MutableStateFlow(RegionsUiState())
     val uiState: StateFlow<RegionsUiState> = _uiState.asStateFlow()
 
@@ -56,6 +59,23 @@ class RegionsViewModel @Inject constructor(
                 _uiState.update { it.copy(regions = regions, totalUsedBytes = used) }
             }
         }
+        viewModelScope.launch {
+            combine(areaDownloader.activeDownloads, httpDownloads) { ml, http ->
+                http + ml
+            }.collect { merged ->
+                _uiState.update { it.copy(activeProgress = merged) }
+            }
+        }
+        viewModelScope.launch {
+            areaDownloader.events.collect { event ->
+                val msg = when (event) {
+                    is AreaDownloadEvent.Completed -> "Регион «${event.regionName}» скачан!"
+                    is AreaDownloadEvent.Failed -> "Ошибка «${event.regionName}»: ${event.error}"
+                    is AreaDownloadEvent.Cancelled -> "Загрузка «${event.regionName}» отменена"
+                }
+                _uiState.update { it.copy(statusMessage = msg) }
+            }
+        }
     }
 
     fun onSearchQueryChanged(query: String) {
@@ -67,18 +87,19 @@ class RegionsViewModel @Inject constructor(
     }
 
     fun installRegion(region: OfflineRegion) {
-        viewModelScope.launch {
-            if (region.format == TileFormat.MAPLIBRE_OFFLINE) {
-                areaDownloader.downloadArea(
-                    regionName = region.name,
-                    bounds = region.bounds,
-                    minZoom = region.minZoom.toDouble(),
-                    maxZoom = region.maxZoom.toDouble(),
-                    styleUrl = region.styleUrl ?: MapLibreAreaDownloader.DEFAULT_STYLE_URL,
-                    existingRegionId = region.id
-                ).collect(::handleProgress)
-            } else {
-                mapRepository.installRegion(region.id).collect(::handleProgress)
+        if (region.format == TileFormat.MAPLIBRE_OFFLINE) {
+            areaDownloader.startAreaDownload(
+                regionName = region.name,
+                bounds = region.bounds,
+                minZoom = region.minZoom.toDouble(),
+                maxZoom = region.maxZoom.toDouble(),
+                styleUrl = region.styleUrl ?: MapLibreAreaDownloader.DEFAULT_STYLE_URL,
+                existingRegionId = region.id
+            )
+            _uiState.update { it.copy(statusMessage = "Начата загрузка «${region.name}»…") }
+        } else {
+            viewModelScope.launch {
+                mapRepository.installRegion(region.id).collect(::handleHttpProgress)
             }
         }
     }
@@ -90,7 +111,7 @@ class RegionsViewModel @Inject constructor(
         }
         viewModelScope.launch {
             mapRepository.downloadRegionFromUrl(url = url, regionName = regionName)
-                .collect(::handleProgress)
+                .collect(::handleHttpProgress)
         }
     }
 
@@ -123,13 +144,11 @@ class RegionsViewModel @Inject constructor(
 
     fun cancelDownload(region: OfflineRegion) {
         if (region.format == TileFormat.MAPLIBRE_OFFLINE) {
-            areaDownloader.cancelAreaDownload(region.id)
+            areaDownloader.cancelAreaDownload(region.id, region.name)
         } else {
             mapRepository.cancelDownload(region.id)
-        }
-        _uiState.update { state ->
-            val updated = state.activeProgress.toMutableMap().apply { remove(region.id) }
-            state.copy(activeProgress = updated, statusMessage = "Загрузка «${region.name}» отменена")
+            httpDownloads.update { it - region.id }
+            _uiState.update { it.copy(statusMessage = "Загрузка «${region.name}» отменена") }
         }
     }
 
@@ -157,24 +176,19 @@ class RegionsViewModel @Inject constructor(
         }
     }
 
-    private fun handleProgress(progress: InstallProgress) {
-        _uiState.update { state ->
-            val updated = state.activeProgress.toMutableMap()
-            val message = when (progress.phase) {
-                InstallProgress.Phase.COMPLETED -> {
-                    updated.remove(progress.regionId)
-                    "Регион успешно скачан"
-                }
-                InstallProgress.Phase.FAILED -> {
-                    updated.remove(progress.regionId)
-                    progress.errorMessage ?: "Ошибка загрузки"
-                }
-                else -> {
-                    updated[progress.regionId] = progress
-                    null
-                }
+    private fun handleHttpProgress(progress: InstallProgress) {
+        when (progress.phase) {
+            InstallProgress.Phase.COMPLETED -> {
+                httpDownloads.update { it - progress.regionId }
+                _uiState.update { it.copy(statusMessage = "Регион успешно скачан") }
             }
-            state.copy(activeProgress = updated, statusMessage = message ?: state.statusMessage)
+            InstallProgress.Phase.FAILED -> {
+                httpDownloads.update { it - progress.regionId }
+                _uiState.update { it.copy(statusMessage = progress.errorMessage ?: "Ошибка загрузки") }
+            }
+            else -> {
+                httpDownloads.update { it + (progress.regionId to progress) }
+            }
         }
     }
 

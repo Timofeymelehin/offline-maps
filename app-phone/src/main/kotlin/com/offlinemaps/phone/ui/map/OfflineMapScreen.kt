@@ -123,6 +123,16 @@ private const val CAT_TRAFFIC_JAM = "traffic_jam"
 private const val CAT_TRAFFIC_ACCIDENT = "traffic_accident"
 private const val CAT_TRAFFIC_ROADWORK = "traffic_roadwork"
 
+object CameraZoomHelper {
+    const val RECENTER_MIN_ZOOM = 15.5
+
+    /**
+     * Always zooms in to street level (15.5) when tapping MyLocation, or preserves a deeper zoom
+     * if the user is already zoomed closer.
+     */
+    fun targetZoomForRecenter(currentZoom: Double): Double = maxOf(currentZoom, RECENTER_MIN_ZOOM)
+}
+
 @Composable
 fun OfflineMapScreen(
     permissionGrantTick: Int = 0,
@@ -147,9 +157,29 @@ fun OfflineMapScreen(
         }
     }
 
-    val mapRef = remember { arrayOfNulls<MapLibreMap>(1) }
+    var mapInstance by remember { mutableStateOf<MapLibreMap?>(null) }
     val mapView = remember {
         MapView(context).apply { onCreate(null) }
+    }
+
+    // Recenter & zoom directly whenever the user taps MyLocation OR on the very first fix.
+    // Never blocked by map.style == null!
+    LaunchedEffect(mapInstance, state.recenterTrigger, state.currentLocation?.timestampMs) {
+        val map = mapInstance ?: return@LaunchedEffect
+        val loc = state.currentLocation ?: return@LaunchedEffect
+        val forceRecenter = state.recenterTrigger != lastHandledRecenter
+        if (forceRecenter || !didInitialCenter) {
+            lastHandledRecenter = state.recenterTrigger
+            didInitialCenter = true
+            val targetZoom = CameraZoomHelper.targetZoomForRecenter(map.cameraPosition.zoom)
+            map.animateCamera(
+                CameraUpdateFactory.newLatLngZoom(
+                    LatLng(loc.point.latitude, loc.point.longitude),
+                    targetZoom
+                ),
+                600
+            )
+        }
     }
 
     DisposableEffect(lifecycleOwner, mapView) {
@@ -172,7 +202,7 @@ fun OfflineMapScreen(
             modifier = Modifier.fillMaxSize(),
             factory = {
                 mapView.getMapAsync { map ->
-                    mapRef[0] = map
+                    mapInstance = map
                     map.uiSettings.isCompassEnabled = false
                     map.uiSettings.isAttributionEnabled = false
                     map.uiSettings.isLogoEnabled = false
@@ -188,7 +218,7 @@ fun OfflineMapScreen(
                 mapView
             },
             update = {
-                val map = mapRef[0] ?: return@AndroidView
+                val map = mapInstance ?: return@AndroidView
                 val style = map.style ?: return@AndroidView
 
                 val expectedTrafficKey = trafficLayerKey(latestState)
@@ -197,21 +227,6 @@ fun OfflineMapScreen(
                 }
 
                 updateGeoJsonSources(style, latestState)
-
-                val loc = latestState.currentLocation
-                val forceRecenter = latestState.recenterTrigger != lastHandledRecenter
-                if (loc != null && (forceRecenter || !didInitialCenter)) {
-                    lastHandledRecenter = latestState.recenterTrigger
-                    didInitialCenter = true
-                    val targetZoom = map.cameraPosition.zoom.coerceAtLeast(13.5)
-                    map.animateCamera(
-                        CameraUpdateFactory.newLatLngZoom(
-                            LatLng(loc.point.latitude, loc.point.longitude),
-                            targetZoom
-                        ),
-                        500
-                    )
-                }
             }
         )
 
@@ -238,21 +253,21 @@ fun OfflineMapScreen(
                         viewModel.reportTrafficIncident(
                             CAT_TRAFFIC_JAM,
                             "Пробка",
-                            mapCenterPoint(mapRef[0])
+                            mapCenterPoint(mapInstance)
                         )
                     },
                     onReportAccident = {
                         viewModel.reportTrafficIncident(
                             CAT_TRAFFIC_ACCIDENT,
                             "ДТП",
-                            mapCenterPoint(mapRef[0])
+                            mapCenterPoint(mapInstance)
                         )
                     },
                     onReportRoadwork = {
                         viewModel.reportTrafficIncident(
                             CAT_TRAFFIC_ROADWORK,
                             "Ремонт дороги",
-                            mapCenterPoint(mapRef[0])
+                            mapCenterPoint(mapInstance)
                         )
                     },
                     onOpenSettings = { showTrafficSettingsDialog = true }
@@ -304,7 +319,7 @@ fun OfflineMapScreen(
             CompassRose(
                 azimuthDegrees = state.headingDegrees,
                 onClick = {
-                    val map = mapRef[0] ?: return@CompassRose
+                    val map = mapInstance ?: return@CompassRose
                     map.animateCamera(
                         CameraUpdateFactory.newCameraPosition(
                             CameraPosition.Builder(map.cameraPosition).bearing(0.0).build()
@@ -327,7 +342,7 @@ fun OfflineMapScreen(
             }
             FilledTonalIconButton(
                 onClick = {
-                    val b = mapRef[0]?.projection?.visibleRegion?.latLngBounds
+                    val b = mapInstance?.projection?.visibleRegion?.latLngBounds
                     if (b != null) {
                         pendingBounds = BoundingBox(
                             minLat = b.latitudeSouth,
@@ -341,7 +356,23 @@ fun OfflineMapScreen(
             ) {
                 Icon(Icons.Default.CloudDownload, contentDescription = "Скачать область")
             }
-            FilledTonalIconButton(onClick = { viewModel.requestRecenterOnUser() }) {
+            FilledTonalIconButton(
+                onClick = {
+                    viewModel.requestRecenterOnUser()
+                    val map = mapInstance
+                    val loc = state.currentLocation
+                    if (map != null && loc != null) {
+                        val targetZoom = CameraZoomHelper.targetZoomForRecenter(map.cameraPosition.zoom)
+                        map.animateCamera(
+                            CameraUpdateFactory.newLatLngZoom(
+                                LatLng(loc.point.latitude, loc.point.longitude),
+                                targetZoom
+                            ),
+                            600
+                        )
+                    }
+                }
+            ) {
                 Icon(
                     imageVector = Icons.Default.MyLocation,
                     contentDescription = "Моё местоположение",

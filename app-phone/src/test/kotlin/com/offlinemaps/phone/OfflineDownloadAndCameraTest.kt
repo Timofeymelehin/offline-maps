@@ -1,0 +1,99 @@
+package com.offlinemaps.phone
+
+import com.offlinemaps.phone.map.OfflineDownloadCompletionGuard
+import com.offlinemaps.phone.traffic.TrafficConfig
+import com.offlinemaps.phone.traffic.TrafficProviderMode
+import com.offlinemaps.phone.ui.map.CameraZoomHelper
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class OfflineDownloadAndCameraTest {
+
+    @Test
+    fun completionGuardBlocksMapLibreZeroZeroAndImpreciseTrap() {
+        // Initial 0/0 callback where MapLibre's isComplete() returns true
+        assertFalse(
+            OfflineDownloadCompletionGuard.isTrulyComplete(
+                isComplete = true,
+                isRequiredResourceCountPrecise = false,
+                requiredResourceCount = 0L,
+                completedResourceCount = 0L,
+                completedTileCount = 0L
+            )
+        )
+        // Initial 1/1 style.json callback before TileJSON is parsed
+        assertFalse(
+            OfflineDownloadCompletionGuard.isTrulyComplete(
+                isComplete = true,
+                isRequiredResourceCountPrecise = false,
+                requiredResourceCount = 1L,
+                completedResourceCount = 1L,
+                completedTileCount = 0L
+            )
+        )
+        // Precise but zero required
+        assertFalse(
+            OfflineDownloadCompletionGuard.isTrulyComplete(
+                isComplete = true,
+                isRequiredResourceCountPrecise = true,
+                requiredResourceCount = 0L,
+                completedResourceCount = 0L,
+                completedTileCount = 0L
+            )
+        )
+        // Still downloading
+        assertFalse(
+            OfflineDownloadCompletionGuard.isTrulyComplete(
+                isComplete = false,
+                isRequiredResourceCountPrecise = true,
+                requiredResourceCount = 500L,
+                completedResourceCount = 499L,
+                completedTileCount = 490L
+            )
+        )
+        // Truly completed
+        assertTrue(
+            OfflineDownloadCompletionGuard.isTrulyComplete(
+                isComplete = true,
+                isRequiredResourceCountPrecise = true,
+                requiredResourceCount = 500L,
+                completedResourceCount = 500L,
+                completedTileCount = 492L
+            )
+        )
+    }
+
+    @Test
+    fun cameraZoomHelperAlwaysZoomsInToStreetLevel() {
+        assertEquals(15.5, CameraZoomHelper.targetZoomForRecenter(2.0), 0.001)
+        assertEquals(15.5, CameraZoomHelper.targetZoomForRecenter(12.0), 0.001)
+        assertEquals(15.5, CameraZoomHelper.targetZoomForRecenter(13.5), 0.001)
+        // Preserves deeper zoom if user already zoomed in closer
+        assertEquals(17.2, CameraZoomHelper.targetZoomForRecenter(17.2), 0.001)
+    }
+
+    @Test
+    fun trafficConfigResolvesTileTemplatesCorrectly() {
+        val local = TrafficConfig(providerMode = TrafficProviderMode.LOCAL_ONLY)
+        assertNull(local.resolveTileUrlTemplate())
+
+        val tomtomEmpty = TrafficConfig(providerMode = TrafficProviderMode.TOMTOM_FREE_KEY, tomTomApiKey = "  ")
+        assertNull(tomtomEmpty.resolveTileUrlTemplate())
+
+        val tomtomValid = TrafficConfig(providerMode = TrafficProviderMode.TOMTOM_FREE_KEY, tomTomApiKey = "abc123")
+        val url = tomtomValid.resolveTileUrlTemplate()
+        assertNotNull(url)
+        assertTrue(url!!.contains("key=abc123"))
+        assertTrue(url.contains("{z}/{x}/{y}"))
+
+        val customValid = TrafficConfig(
+            providerMode = TrafficProviderMode.CUSTOM_XYZ_URL,
+            customTileUrl = "https://example.com/traffic/{z}/{x}/{y}.png"
+        )
+        assertEquals("https://example.com/traffic/{z}/{x}/{y}.png", customValid.resolveTileUrlTemplate())
+    }
+}

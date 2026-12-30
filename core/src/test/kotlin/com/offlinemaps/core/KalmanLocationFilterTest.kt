@@ -12,13 +12,24 @@ class KalmanLocationFilterTest {
 
     @Test
     fun rejectsLowAccuracyFix() {
-        val filter = KalmanLocationFilter(maxAccuracyMeters = 50f)
+        val filter = KalmanLocationFilter(maxAccuracyMeters = 250f)
         val bad = LocationFix(
             point = GeoPoint(55.7558, 37.6173),
-            accuracyMeters = 120f,
+            accuracyMeters = 320f,
             timestampMs = 1_000L
         )
         assertNull(filter.process(bad))
+    }
+
+    @Test
+    fun acceptsIndoorColdStartFixWithinThreshold() {
+        val filter = KalmanLocationFilter()
+        val indoor = LocationFix(
+            point = GeoPoint(56.3269, 44.0059),
+            accuracyMeters = 150f,
+            timestampMs = 1_000L
+        )
+        assertNotNull(filter.process(indoor))
     }
 
     @Test

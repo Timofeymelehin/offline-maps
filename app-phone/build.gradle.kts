@@ -14,8 +14,8 @@ android {
         applicationId = "com.offlinemaps.phone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
     }
 
     buildFeatures {
@@ -62,5 +62,6 @@ dependencies {
     // Offline vector maps via MapLibre Native (no proprietary online tile key required)
     implementation(libs.maplibre.android)
 
+    testImplementation(libs.junit)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

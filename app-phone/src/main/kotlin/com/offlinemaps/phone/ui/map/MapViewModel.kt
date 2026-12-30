@@ -27,6 +27,7 @@ import com.offlinemaps.core.model.Waypoint
 import com.offlinemaps.core.sync.SyncConnectionState
 import com.offlinemaps.core.sync.SyncPacket
 import com.offlinemaps.data.location.LocationTrackingService
+import com.offlinemaps.phone.map.AreaDownloadEvent
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
 import com.offlinemaps.phone.traffic.TrafficConfig
 import com.offlinemaps.phone.traffic.TrafficPreferences
@@ -146,6 +147,22 @@ class MapViewModel @Inject constructor(
         restartLocationUpdates()
         syncTrafficRefreshLoop()
 
+        viewModelScope.launch {
+            areaDownloader.activeDownloads.collect { downloads ->
+                _uiState.update { it.copy(areaDownloadProgress = downloads.values.firstOrNull()) }
+            }
+        }
+        viewModelScope.launch {
+            areaDownloader.events.collect { event ->
+                val msg = when (event) {
+                    is AreaDownloadEvent.Completed -> "Область «${event.regionName}» скачана для офлайна"
+                    is AreaDownloadEvent.Failed -> "Ошибка загрузки «${event.regionName}»: ${event.error}"
+                    is AreaDownloadEvent.Cancelled -> "Загрузка «${event.regionName}» отменена"
+                }
+                _uiState.update { it.copy(lastGpxMessage = msg) }
+            }
+        }
+
         rotationSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
@@ -263,36 +280,13 @@ class MapViewModel @Inject constructor(
         bounds: BoundingBox,
         maxZoom: Double
     ) {
-        viewModelScope.launch {
-            areaDownloader.downloadArea(
-                regionName = regionName,
-                bounds = bounds,
-                minZoom = (maxZoom - 5.0).coerceAtLeast(6.0),
-                maxZoom = maxZoom
-            ).collect { progress ->
-                when (progress.phase) {
-                    InstallProgress.Phase.COMPLETED -> {
-                        _uiState.update {
-                            it.copy(
-                                areaDownloadProgress = null,
-                                lastGpxMessage = "Область «$regionName» сохранена для офлайна"
-                            )
-                        }
-                    }
-                    InstallProgress.Phase.FAILED -> {
-                        _uiState.update {
-                            it.copy(
-                                areaDownloadProgress = null,
-                                lastGpxMessage = "Ошибка загрузки области: ${progress.errorMessage}"
-                            )
-                        }
-                    }
-                    else -> {
-                        _uiState.update { it.copy(areaDownloadProgress = progress) }
-                    }
-                }
-            }
-        }
+        areaDownloader.startAreaDownload(
+            regionName = regionName,
+            bounds = bounds,
+            minZoom = (maxZoom - 5.0).coerceAtLeast(6.0),
+            maxZoom = maxZoom
+        )
+        _uiState.update { it.copy(lastGpxMessage = "Начата загрузка области «$regionName»…") }
     }
 
     fun startRecording() {
@@ -377,7 +371,13 @@ class MapViewModel @Inject constructor(
         if (locationJob?.isActive != true) {
             restartLocationUpdates()
         }
-        _uiState.update { it.copy(followUser = true, recenterTrigger = it.recenterTrigger + 1) }
+        _uiState.update {
+            it.copy(
+                followUser = true,
+                recenterTrigger = it.recenterTrigger + 1,
+                lastGpxMessage = if (it.currentLocation == null) "Определяю местоположение…" else null
+            )
+        }
     }
 
     fun clearMessage() {

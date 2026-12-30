@@ -26,6 +26,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -264,7 +265,16 @@ private fun RegionRow(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                StatusChip(region.status)
+                StatusChip(
+                    status = region.status,
+                    onClick = {
+                        if (progress == null &&
+                            (region.status == RegionStatus.AVAILABLE || region.status == RegionStatus.CORRUPTED)
+                        ) {
+                            onInstall()
+                        }
+                    }
+                )
             }
 
             if (progress != null) {
@@ -281,15 +291,17 @@ private fun RegionRow(
                 Text(text = progressText, style = MaterialTheme.typography.labelSmall)
             }
 
-            Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (progress != null) {
-                    IconButton(onClick = onCancel) {
-                        Icon(Icons.Default.Close, contentDescription = "Отменить")
+                    FilledTonalButton(onClick = onCancel) {
+                        Icon(Icons.Default.Close, contentDescription = null)
+                        Text(" Отмена")
                     }
                 } else if (region.status == RegionStatus.AVAILABLE || region.status == RegionStatus.CORRUPTED) {
-                    IconButton(onClick = onInstall) {
-                        Icon(Icons.Default.Download, contentDescription = "Скачать")
+                    FilledTonalButton(onClick = onInstall) {
+                        Icon(Icons.Default.Download, contentDescription = null)
+                        Text(" Скачать")
                     }
                 }
                 if (region.status == RegionStatus.INSTALLED) {
@@ -308,7 +320,7 @@ private fun RegionRow(
 }
 
 @Composable
-private fun StatusChip(status: RegionStatus) {
+private fun StatusChip(status: RegionStatus, onClick: () -> Unit = {}) {
     val (label, color, icon) = when (status) {
         RegionStatus.INSTALLED -> Triple("Скачан", Color(0xFF66BB6A), Icons.Default.CheckCircle)
         RegionStatus.DOWNLOADING -> Triple("Загрузка…", Color(0xFFFFB300), Icons.Default.Download)
@@ -317,7 +329,7 @@ private fun StatusChip(status: RegionStatus) {
         RegionStatus.AVAILABLE -> Triple("Доступен", Color.Gray, Icons.Default.Download)
     }
     AssistChip(
-        onClick = {},
+        onClick = onClick,
         label = { Text(label, style = MaterialTheme.typography.labelSmall) },
         leadingIcon = { Icon(icon, contentDescription = null, tint = color) }
     )
