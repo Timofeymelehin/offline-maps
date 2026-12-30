@@ -1,6 +1,7 @@
 package com.offlinemaps.data.repository
 
 import com.offlinemaps.core.contract.OfflinePlaceIndexRepository
+import com.offlinemaps.core.model.BoundingBox
 import com.offlinemaps.core.model.CachedPlace
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.SavedPlaceSlot
@@ -46,6 +47,26 @@ class OfflinePlaceIndexRepositoryImpl @Inject constructor(
     override suspend fun searchOffline(query: String, limit: Int): List<CachedPlace> =
         withContext(Dispatchers.IO) {
             placeDao.search(query.trim().lowercase(), limit).map { it.toDomain() }
+        }
+
+    override fun observePlacesInBounds(bounds: BoundingBox, limit: Int): Flow<List<CachedPlace>> =
+        placeDao.observeInBounds(
+            minLat = bounds.minLat,
+            maxLat = bounds.maxLat,
+            minLon = bounds.minLon,
+            maxLon = bounds.maxLon,
+            limit = limit
+        ).map { list -> list.map { it.toDomain() } }
+
+    override suspend fun getPlacesInBounds(bounds: BoundingBox, limit: Int): List<CachedPlace> =
+        withContext(Dispatchers.IO) {
+            placeDao.getInBounds(
+                minLat = bounds.minLat,
+                maxLat = bounds.maxLat,
+                minLon = bounds.minLon,
+                maxLon = bounds.maxLon,
+                limit = limit
+            ).map { it.toDomain() }
         }
 
     override fun observeSearchHistory(): Flow<List<SearchHistoryEntry>> =

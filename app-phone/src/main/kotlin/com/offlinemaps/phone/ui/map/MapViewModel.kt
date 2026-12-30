@@ -47,6 +47,8 @@ import com.offlinemaps.phone.map.MapLibreAreaDownloader
 import com.offlinemaps.phone.nav.VoiceNavigator
 import com.offlinemaps.phone.places.MapPlace
 import com.offlinemaps.phone.places.NominatimPlaceSearcher
+import com.offlinemaps.phone.places.OverpassPoiLoader
+import com.offlinemaps.phone.places.PlaceCategoryMapper
 import com.offlinemaps.phone.places.PlaceFilterGroup
 import com.offlinemaps.phone.traffic.TrafficConfig
 import com.offlinemaps.phone.traffic.TrafficPreferences
@@ -82,6 +84,8 @@ data class MapUiState(
     val trafficRefreshToken: Int = 0,
     val selectedPlace: MapPlace? = null,
     val visibleMapPlaces: List<MapPlace> = emptyList(),
+    val mapPois: List<MapPlace> = emptyList(),
+    val isLoadingMapPois: Boolean = false,
     val onlineSearchResults: List<MapPlace> = emptyList(),
     val offlineSearchResults: List<MapPlace> = emptyList(),
     val searchHistory: List<SearchHistoryEntry> = emptyList(),
@@ -117,6 +121,7 @@ class MapViewModel @Inject constructor(
     private val routeCache: RouteCacheRepository,
     private val placeIndex: OfflinePlaceIndexRepository,
     private val placeSearcher: NominatimPlaceSearcher,
+    private val overpassPoiLoader: OverpassPoiLoader,
     private val voiceNavigator: VoiceNavigator,
     private val areaDownloader: MapLibreAreaDownloader,
     private val trafficPreferences: TrafficPreferences,
@@ -139,6 +144,8 @@ class MapViewModel @Inject constructor(
     private val syncSeq = AtomicLong(1L)
     private var locationJob: Job? = null
     private var trafficRefreshJob: Job? = null
+    private var poiLoadJob: Job? = null
+    private var lastFetchedPoiCenter: GeoPoint? = null
     private var lastOffRouteRerouteMs: Long = 0L
 
     init {
@@ -668,6 +675,67 @@ class MapViewModel @Inject constructor(
         }
     }
 
+    fun onViewportChanged(bounds: BoundingBox, zoom: Double, forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            val cached = placeIndex.getPlacesInBounds(bounds, limit = 250).map { it.toMapPlace() }
+            if (cached.isNotEmpty() || _uiState.value.mapPois.isEmpty()) {
+                _uiState.update { it.copy(mapPois = cached) }
+            }
+        }
+
+        if (zoom < MIN_POI_FETCH_ZOOM && !forceRefresh) return
+        val center = GeoPoint(
+            latitude = (bounds.minLat + bounds.maxLat) / 2.0,
+            longitude = (bounds.minLon + bounds.maxLon) / 2.0
+        )
+        val lastCenter = lastFetchedPoiCenter
+        val movedEnough = lastCenter == null || GeoMath.distanceMeters(lastCenter, center) > POI_REFETCH_DISTANCE_METERS
+        if (!forceRefresh && !movedEnough) return
+
+        poiLoadJob?.cancel()
+        poiLoadJob = viewModelScope.launch {
+            if (!forceRefresh) delay(POI_FETCH_DEBOUNCE_MS)
+            _uiState.update { it.copy(isLoadingMapPois = true) }
+            try {
+                val fetched = overpassPoiLoader.fetchPoisInBounds(bounds)
+                if (fetched.isNotEmpty()) {
+                    placeIndex.indexPlaces(
+                        fetched.map {
+                            CachedPlace(
+                                id = it.id,
+                                name = it.name,
+                                categoryKey = it.categoryKey,
+                                categoryLabelRu = it.categoryLabelRu,
+                                point = it.point,
+                                subtitle = it.subtitle
+                            )
+                        }
+                    )
+                    lastFetchedPoiCenter = center
+                    val refreshed = placeIndex.getPlacesInBounds(bounds, limit = 250).map { it.toMapPlace() }
+                    _uiState.update { it.copy(mapPois = refreshed) }
+                } else if (forceRefresh) {
+                    _uiState.update {
+                        it.copy(lastGpxMessage = "Новые места не найдены (офлайн или сервер недоступен)")
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isLoadingMapPois = false) }
+            }
+        }
+    }
+
+    private fun CachedPlace.toMapPlace(): MapPlace = MapPlace(
+        id = id,
+        name = name,
+        categoryKey = categoryKey,
+        categoryLabelRu = categoryLabelRu,
+        filterGroup = PlaceCategoryMapper.filterGroup(categoryKey, isSaved = slot != null),
+        point = point,
+        subtitle = subtitle,
+        isSavedWaypoint = slot != null
+    )
+
     fun searchPlacesHybrid(query: String, bounds: BoundingBox?) {
         val clean = query.trim()
         if (clean.length < 2) {
@@ -676,18 +744,7 @@ class MapViewModel @Inject constructor(
         }
         viewModelScope.launch {
             placeIndex.recordSearchQuery(clean)
-            val offlineHits = placeIndex.searchOffline(clean).map {
-                MapPlace(
-                    id = it.id,
-                    name = it.name,
-                    categoryKey = it.categoryKey,
-                    categoryLabelRu = it.categoryLabelRu,
-                    filterGroup = if (it.slot != null) PlaceFilterGroup.SAVED else PlaceFilterGroup.ALL,
-                    point = it.point,
-                    subtitle = it.subtitle,
-                    isSavedWaypoint = it.slot != null
-                )
-            }
+            val offlineHits = placeIndex.searchOffline(clean).map { it.toMapPlace() }
             _uiState.update { it.copy(offlineSearchResults = offlineHits, isSearchingOnline = true) }
             val onlineHits = placeSearcher.search(clean, bounds)
             if (onlineHits.isNotEmpty()) {
@@ -849,6 +906,7 @@ class MapViewModel @Inject constructor(
     override fun onCleared() {
         locationJob?.cancel()
         trafficRefreshJob?.cancel()
+        poiLoadJob?.cancel()
         voiceNavigator.release()
         sensorManager.unregisterListener(this)
         super.onCleared()
@@ -857,5 +915,8 @@ class MapViewModel @Inject constructor(
     companion object {
         private const val TRAFFIC_REFRESH_INTERVAL_MS = 120_000L
         private const val REROUTE_COOLDOWN_MS = 25_000L
+        private const val MIN_POI_FETCH_ZOOM = 13.0
+        private const val POI_REFETCH_DISTANCE_METERS = 350.0
+        private const val POI_FETCH_DEBOUNCE_MS = 650L
     }
 }

@@ -4,6 +4,7 @@ import com.offlinemaps.core.geo.GeoMath
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.Waypoint
 import org.maplibre.geojson.Feature
+import org.maplibre.geojson.MultiPoint
 import org.maplibre.geojson.Point
 import java.util.Locale
 
@@ -41,8 +42,22 @@ object PlaceCategoryMapper {
             "bakery" -> "Пекарня"
             "supermarket" -> "Супермаркет"
             "convenience" -> "Продукты"
+            "grocery" -> "Продукты"
             "mall", "department_store" -> "Торговый центр"
-            "shop", "clothes", "books", "hardware", "electronics" -> "Магазин"
+            "clothing_store", "clothes" -> "Одежда"
+            "alcohol_shop", "beverages", "wine", "beer" -> "Напитки / алкомаркет"
+            "beauty", "hairdresser", "cosmetics" -> "Красота / парикмахерская"
+            "jewelry" -> "Ювелирный"
+            "craft", "art" -> "Творчество / подарки"
+            "interior_decoration", "furniture" -> "Мебель и интерьер"
+            "florist" -> "Цветы"
+            "gift" -> "Подарки"
+            "pet" -> "Зоомагазин"
+            "shoes" -> "Обувь"
+            "toys" -> "Игрушки"
+            "chemist" -> "Косметика и бытовая химия"
+            "optician" -> "Оптика"
+            "shop", "books", "hardware", "electronics", "doityourself", "variety_store" -> "Магазин"
             "pharmacy" -> "Аптека"
             "hospital" -> "Больница"
             "clinic", "doctors" -> "Поликлиника"
@@ -53,18 +68,19 @@ object PlaceCategoryMapper {
             "park", "garden", "playground" -> "Парк / сквер"
             "forest", "wood" -> "Лес"
             "beach" -> "Пляж"
-            "bus_stop", "bus_station" -> "Остановка"
-            "station", "railway", "halt", "tram_stop", "subway" -> "Станция / вокзал"
+            "bus", "bus_stop", "bus_station" -> "Остановка"
+            "rail", "station", "railway", "halt", "tram_stop", "subway" -> "Станция / вокзал"
             "aerodrome", "airport" -> "Аэропорт"
-            "hotel", "hostel", "motel", "guest_house" -> "Отель"
+            "lodging", "hotel", "hostel", "motel", "guest_house" -> "Отель"
             "museum" -> "Музей"
             "attraction", "monument", "memorial", "viewpoint" -> "Достопримечательность"
-            "theatre", "cinema", "library" -> "Культура"
+            "theatre", "cinema", "library", "art_gallery" -> "Культура"
             "bank" -> "Банк"
             "atm" -> "Банкомат"
+            "office" -> "Офис"
             "school", "kindergarten" -> "Школа / сад"
             "university", "college" -> "Университет"
-            "post_office" -> "Почта"
+            "post", "post_office" -> "Почта"
             "place_of_worship", "church", "mosque" -> "Храм"
             "water", "river", "lake" -> "Водоём"
             "peak" -> "Вершина"
@@ -74,6 +90,9 @@ object PlaceCategoryMapper {
             "suburb", "neighbourhood", "quarter" -> "Район"
             "motorway", "trunk", "primary", "secondary", "tertiary", "street", "residential", "road" -> "Дорога"
             "building" -> "Здание"
+            "speed_camera" -> "Камера скорости"
+            "home" -> "Дом"
+            "work" -> "Работа"
             "traffic_jam" -> "Пробка"
             "traffic_accident" -> "ДТП"
             "traffic_roadwork" -> "Ремонт дороги"
@@ -86,10 +105,16 @@ object PlaceCategoryMapper {
         if (isSaved) return PlaceFilterGroup.SAVED
         val key = (rawSubclass?.takeIf { it.isNotBlank() } ?: rawClass.orEmpty()).lowercase()
         return when (key) {
-            "restaurant", "cafe", "fast_food", "bar", "pub", "bakery" -> PlaceFilterGroup.FOOD
-            "supermarket", "convenience", "mall", "department_store", "shop", "clothes", "books", "hardware", "electronics" -> PlaceFilterGroup.SHOP
-            "park", "garden", "playground", "forest", "wood", "beach", "viewpoint", "attraction", "monument" -> PlaceFilterGroup.PARK
-            "bus_stop", "bus_station", "station", "railway", "halt", "tram_stop", "subway", "parking", "aerodrome", "airport" -> PlaceFilterGroup.TRANSPORT
+            "restaurant", "cafe", "fast_food", "bar", "pub", "bakery", "beer" -> PlaceFilterGroup.FOOD
+            "supermarket", "convenience", "grocery", "mall", "department_store", "shop",
+            "clothing_store", "clothes", "books", "hardware", "electronics", "doityourself",
+            "alcohol_shop", "beverages", "wine", "beauty", "hairdresser", "cosmetics",
+            "jewelry", "craft", "art", "interior_decoration", "furniture", "florist",
+            "gift", "pet", "shoes", "toys", "chemist", "optician", "variety_store" -> PlaceFilterGroup.SHOP
+            "park", "garden", "playground", "forest", "wood", "beach", "viewpoint",
+            "attraction", "monument", "museum", "art_gallery" -> PlaceFilterGroup.PARK
+            "bus", "bus_stop", "bus_station", "rail", "station", "railway", "halt",
+            "tram_stop", "subway", "parking", "aerodrome", "airport" -> PlaceFilterGroup.TRANSPORT
             "fuel", "charging_station" -> PlaceFilterGroup.FUEL
             "pharmacy", "hospital", "clinic", "doctors", "dentist" -> PlaceFilterGroup.HEALTH
             else -> PlaceFilterGroup.ALL
@@ -97,11 +122,19 @@ object PlaceCategoryMapper {
     }
 
     /**
-     * Picks the best localized display name from vector tile properties, preferring Russian.
+     * Picks the best localized display name from vector tile or OSM properties, preferring Russian.
      */
-    fun pickLocalizedName(nameRu: String?, nameDefault: String?, nameEn: String?): String? {
+    fun pickLocalizedName(
+        nameRu: String?,
+        nameDefault: String?,
+        nameEn: String?,
+        nameNonLatin: String? = null,
+        nameLatin: String? = null
+    ): String? {
         return nameRu?.trim()?.takeIf { it.isNotEmpty() }
+            ?: nameNonLatin?.trim()?.takeIf { it.isNotEmpty() }
             ?: nameDefault?.trim()?.takeIf { it.isNotEmpty() }
+            ?: nameLatin?.trim()?.takeIf { it.isNotEmpty() }
             ?: nameEn?.trim()?.takeIf { it.isNotEmpty() }
     }
 }
@@ -195,30 +228,105 @@ object PlaceExtractor {
     private fun toMapPlaceOrNull(feature: Feature, fallbackPoint: GeoPoint): MapPlace? {
         val props = feature.properties() ?: return null
         val rawClass = props.get("class")?.takeIf { !it.isJsonNull }?.asString
+            ?: props.get("category")?.takeIf { !it.isJsonNull }?.asString
         val rawSubclass = props.get("subclass")?.takeIf { !it.isJsonNull }?.asString
         val nameRu = props.get("name:ru")?.takeIf { !it.isJsonNull }?.asString
+        val nameNonLatin = props.get("name:nonlatin")?.takeIf { !it.isJsonNull }?.asString
         val nameDefault = props.get("name")?.takeIf { !it.isJsonNull }?.asString
-        val nameEn = props.get("name:en")?.takeIf { !it.isJsonNull }?.asString
+        val nameLatin = props.get("name:latin")?.takeIf { !it.isJsonNull }?.asString
+        val nameEn = props.get("name_en")?.takeIf { !it.isJsonNull }?.asString
+            ?: props.get("name:en")?.takeIf { !it.isJsonNull }?.asString
+        val houseNumber = props.get("housenumber")?.takeIf { !it.isJsonNull }?.asString
+        val subtitleProp = props.get("subtitle")?.takeIf { !it.isJsonNull }?.asString
+        val idProp = props.get("id")?.takeIf { !it.isJsonNull }?.asString
+        val waypointIdProp = props.get("waypointId")?.takeIf { !it.isJsonNull }?.asLong
+        val isSavedProp = props.get("isSaved")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
 
-        val displayName = PlaceCategoryMapper.pickLocalizedName(nameRu, nameDefault, nameEn)
-            ?: return null
+        var displayName = PlaceCategoryMapper.pickLocalizedName(
+            nameRu = nameRu,
+            nameDefault = nameDefault,
+            nameEn = nameEn,
+            nameNonLatin = nameNonLatin,
+            nameLatin = nameLatin
+        )
+        var effectiveClass = rawClass
+        if (displayName == null) {
+            if (!houseNumber.isNullOrBlank()) {
+                displayName = "Дом $houseNumber"
+                effectiveClass = "building"
+            } else {
+                return null
+            }
+        }
 
-        val catKey = (rawSubclass?.takeIf { it.isNotBlank() } ?: rawClass.orEmpty()).lowercase()
-        // Skip generic unnamed structural polygons when browsing POIs.
-        val geomPoint = (feature.geometry() as? Point)?.let {
-            GeoPoint(it.latitude(), it.longitude())
-        } ?: fallbackPoint
+        val catKey = (rawSubclass?.takeIf { it.isNotBlank() } ?: effectiveClass.orEmpty()).lowercase()
+        val geomPoint = when (val geom = feature.geometry()) {
+            is Point -> GeoPoint(geom.latitude(), geom.longitude())
+            is MultiPoint -> geom.coordinates().firstOrNull()?.let { GeoPoint(it.latitude(), it.longitude()) } ?: fallbackPoint
+            else -> fallbackPoint
+        }
 
-        val isSaved = catKey == "poi" || catKey.startsWith("traffic_")
+        val isSaved = isSavedProp || waypointIdProp != null || catKey == "poi" || catKey.startsWith("traffic_") || catKey == "speed_camera"
         return MapPlace(
-            id = "${displayName.lowercase()}_${String.format(Locale.US, "%.4f_%.4f", geomPoint.latitude, geomPoint.longitude)}",
+            id = idProp ?: "${displayName.lowercase()}_${String.format(Locale.US, "%.4f_%.4f", geomPoint.latitude, geomPoint.longitude)}",
             name = displayName,
             categoryKey = catKey.ifEmpty { "place" },
-            categoryLabelRu = PlaceCategoryMapper.labelRu(rawClass, rawSubclass),
-            filterGroup = PlaceCategoryMapper.filterGroup(rawClass, rawSubclass, isSaved = isSaved),
+            categoryLabelRu = PlaceCategoryMapper.labelRu(effectiveClass, rawSubclass),
+            filterGroup = PlaceCategoryMapper.filterGroup(effectiveClass, rawSubclass, isSaved = isSaved),
             point = geomPoint,
-            subtitle = null,
-            isSavedWaypoint = isSaved
+            subtitle = subtitleProp,
+            isSavedWaypoint = isSaved,
+            waypointId = waypointIdProp
         )
+    }
+}
+
+object TapPlaceResolver {
+    /**
+     * Resolves a user map tap using proximity search over saved waypoints and cached OSM POIs
+     * before falling back to vector tile features or raw coordinates.
+     */
+    fun resolveTap(
+        tapPoint: GeoPoint,
+        currentZoom: Double,
+        density: Float,
+        cachedMapPois: List<MapPlace>,
+        waypoints: List<Waypoint>,
+        renderedFeatures: List<Feature>
+    ): MapPlace {
+        val hitRadiusMeters = (GeoMath.metersPerPixel(tapPoint.latitude, currentZoom) * 34.0 * density)
+            .coerceIn(20.0, 220.0)
+
+        val nearestWaypoint = waypoints
+            .map { it to GeoMath.distanceMeters(tapPoint, it.point) }
+            .filter { (_, dist) -> dist <= hitRadiusMeters }
+            .minByOrNull { (_, dist) -> dist }
+            ?.first
+
+        if (nearestWaypoint != null) {
+            return MapPlace(
+                id = "saved_${nearestWaypoint.id}",
+                name = nearestWaypoint.name,
+                categoryKey = nearestWaypoint.category,
+                categoryLabelRu = PlaceCategoryMapper.labelRu(nearestWaypoint.category),
+                filterGroup = PlaceFilterGroup.SAVED,
+                point = nearestWaypoint.point,
+                subtitle = nearestWaypoint.description,
+                isSavedWaypoint = true,
+                waypointId = nearestWaypoint.id
+            )
+        }
+
+        val nearestPoi = cachedMapPois
+            .map { it to GeoMath.distanceMeters(tapPoint, it.point) }
+            .filter { (_, dist) -> dist <= hitRadiusMeters }
+            .minByOrNull { (_, dist) -> dist }
+            ?.first
+
+        if (nearestPoi != null) {
+            return nearestPoi
+        }
+
+        return PlaceExtractor.fromFeatures(renderedFeatures, tapPoint)
     }
 }

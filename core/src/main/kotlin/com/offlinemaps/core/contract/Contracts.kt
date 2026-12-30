@@ -155,6 +155,8 @@ interface RouteCacheRepository {
 interface OfflinePlaceIndexRepository {
     suspend fun indexPlaces(places: List<CachedPlace>)
     suspend fun searchOffline(query: String, limit: Int = 30): List<CachedPlace>
+    fun observePlacesInBounds(bounds: BoundingBox, limit: Int = 250): Flow<List<CachedPlace>>
+    suspend fun getPlacesInBounds(bounds: BoundingBox, limit: Int = 250): List<CachedPlace>
     fun observeSearchHistory(): Flow<List<SearchHistoryEntry>>
     suspend fun recordSearchQuery(query: String)
     suspend fun saveSlot(slot: SavedPlaceSlot, name: String, point: GeoPoint, subtitle: String? = null)

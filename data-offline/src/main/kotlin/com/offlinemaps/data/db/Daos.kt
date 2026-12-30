@@ -124,6 +124,32 @@ interface CachedPlaceDao {
     )
     suspend fun search(q: String, limit: Int): List<CachedPlaceEntity>
 
+    @Query(
+        "SELECT * FROM cached_places " +
+            "WHERE latitude BETWEEN :minLat AND :maxLat AND longitude BETWEEN :minLon AND :maxLon " +
+            "ORDER BY CASE WHEN slot IS NOT NULL THEN 0 ELSE 1 END, updatedAtMs DESC LIMIT :limit"
+    )
+    fun observeInBounds(
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double,
+        limit: Int
+    ): Flow<List<CachedPlaceEntity>>
+
+    @Query(
+        "SELECT * FROM cached_places " +
+            "WHERE latitude BETWEEN :minLat AND :maxLat AND longitude BETWEEN :minLon AND :maxLon " +
+            "ORDER BY CASE WHEN slot IS NOT NULL THEN 0 ELSE 1 END, updatedAtMs DESC LIMIT :limit"
+    )
+    suspend fun getInBounds(
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double,
+        limit: Int
+    ): List<CachedPlaceEntity>
+
     @Query("SELECT * FROM cached_places WHERE slot = :slot LIMIT 1")
     fun observeBySlot(slot: String): Flow<CachedPlaceEntity?>
 
