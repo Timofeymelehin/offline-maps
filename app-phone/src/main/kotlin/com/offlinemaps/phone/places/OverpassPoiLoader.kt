@@ -1,8 +1,10 @@
 package com.offlinemaps.phone.places
 
 import com.offlinemaps.core.geo.GeoMath
+import com.offlinemaps.core.geo.RouteCorridorMatcher
 import com.offlinemaps.core.model.BoundingBox
 import com.offlinemaps.core.model.GeoPoint
+import com.offlinemaps.core.model.OfflineRoute
 import com.offlinemaps.data.repository.LocalRoadGraphStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -19,6 +21,24 @@ data class OsmExactMatch(
     val place: MapPlace,
     val wikidataId: String? = null,
     val brandWikidataId: String? = null
+)
+
+enum class AlongRouteCategory(
+    val labelRu: String,
+    val filterGroup: PlaceFilterGroup,
+    val osmTagRegex: String
+) {
+    FUEL("АЗС", PlaceFilterGroup.FUEL, """["amenity"="fuel"]"""),
+    FOOD("Кафе", PlaceFilterGroup.FOOD, """["amenity"~"cafe|restaurant|fast_food"]"""),
+    PHARMACY("Аптека", PlaceFilterGroup.HEALTH, """["amenity"="pharmacy"]"""),
+    PARKING("Парковка", PlaceFilterGroup.TRANSPORT, """["amenity"="parking"]""")
+}
+
+data class RoadGraphDownloadProgress(
+    val completedTiles: Int,
+    val totalTiles: Int,
+    val addedEdges: Int,
+    val label: String
 )
 
 /**
@@ -45,6 +65,215 @@ class OverpassPoiLoader @Inject constructor(
 
         // 2. Fallback: Lightweight node-only Overpass query on available mirrors.
         fetchFromOverpassFallback(bounds, limit)
+    }
+
+    /**
+     * Finds POIs of [category] strictly along [route] (within [maxDetourMeters]), merging live
+     * Overpass results with locally cached offline places, sorted by distance along the route.
+     */
+    suspend fun fetchAlongRoutePois(
+        route: OfflineRoute,
+        category: AlongRouteCategory,
+        offlinePool: List<MapPlace>,
+        maxDetourMeters: Double = 500.0
+    ): List<Pair<MapPlace, Double>> = withContext(Dispatchers.IO) {
+        if (route.geometry.size < 2) return@withContext emptyList()
+        val bounds = computeCorridorBounds(route.geometry, padDegrees = 0.006, maxSpan = 0.45)
+        val bbox = "${bounds.minLat},${bounds.minLon},${bounds.maxLat},${bounds.maxLon}"
+        val query = buildAlongRouteQuery(bbox, category)
+        val online = fetchOverpassRaw(query, timeoutMs = 8_000)?.let { parseOverpassJson(it) }.orEmpty()
+
+        val combined = online + offlinePool.filter { matchesAlongCategory(it, category) }
+        val deduped = LinkedHashMap<String, Pair<MapPlace, Double>>()
+        for (place in combined) {
+            val match = RouteCorridorMatcher.matchPointToRoute(place.point, route.geometry) ?: continue
+            if (match.distanceFromRouteMeters > maxDetourMeters) continue
+            val key = "${place.name.lowercase()}_${(place.point.latitude * 2_000).toInt()}_${(place.point.longitude * 2_000).toInt()}"
+            val existing = deduped[key]
+            if (existing == null || match.distanceAlongRouteMeters < existing.second) {
+                deduped[key] = place to match.distanceAlongRouteMeters
+            }
+        }
+        deduped.values.sortedBy { it.second }.take(30)
+    }
+
+    /**
+     * Downloads a ~8x7 km city road graph via a single fast Overpass highway query,
+     * falling back to a 3x3 OSM 0.6 Map API grid if Overpass mirrors are unavailable.
+     */
+    suspend fun downloadCityRoadGraph(
+        center: GeoPoint,
+        onProgress: (RoadGraphDownloadProgress) -> Unit = {}
+    ): Int = withContext(Dispatchers.IO) {
+        val cityBounds = BoundingBox(
+            minLat = center.latitude - 0.036,
+            minLon = center.longitude - 0.055,
+            maxLat = center.latitude + 0.036,
+            maxLon = center.longitude + 0.055
+        )
+        onProgress(RoadGraphDownloadProgress(0, 1, 0, "Дороги города"))
+        val overpassBody = fetchOverpassRaw(buildCityRoadsOverpassQuery(cityBounds), timeoutMs = 14_000)
+        if (!overpassBody.isNullOrBlank()) {
+            val cameras = RouteSpeedCameraLoader.parseSpeedCamerasJson(overpassBody)
+            if (cameras.isNotEmpty()) speedCameraLoader.recordHarvestedCameras(cameras)
+            val added = roadGraphStore.ingestOsmMapJson(overpassBody)
+            if (added > 0) {
+                onProgress(RoadGraphDownloadProgress(1, 1, added, "Дороги города"))
+                return@withContext added
+            }
+        }
+
+        // Fallback: 3x3 grid from official OSM 0.6 Map API
+        val latStep = 0.008
+        val lonStep = 0.012
+        val bodies = mutableListOf<String>()
+        var done = 0
+        val total = 9
+        for (row in -1..1) {
+            for (col in -1..1) {
+                val cLat = center.latitude + row * latStep
+                val cLon = center.longitude + col * lonStep
+                val tileBounds = BoundingBox(
+                    minLat = cLat - latStep / 2.0,
+                    minLon = cLon - lonStep / 2.0,
+                    maxLat = cLat + latStep / 2.0,
+                    maxLon = cLon + lonStep / 2.0
+                )
+                fetchOsmMapRaw(tileBounds)?.let { body ->
+                    bodies.add(body)
+                    val cameras = RouteSpeedCameraLoader.parseSpeedCamerasJson(body)
+                    if (cameras.isNotEmpty()) speedCameraLoader.recordHarvestedCameras(cameras)
+                }
+                done++
+                onProgress(RoadGraphDownloadProgress(done, total, 0, "Дороги города"))
+            }
+        }
+        val added = roadGraphStore.ingestBatchOsmMapJsons(bodies)
+        onProgress(RoadGraphDownloadProgress(total, total, added, "Дороги города"))
+        added
+    }
+
+    /**
+     * Downloads road graph chunks along an active route corridor for reliable offline A* routing
+     * and speed-limit display along the entire trip.
+     */
+    suspend fun downloadCorridorRoadGraph(
+        route: OfflineRoute,
+        onProgress: (RoadGraphDownloadProgress) -> Unit = {}
+    ): Int = withContext(Dispatchers.IO) {
+        val waypoints = RouteCorridorMatcher.sampleRouteWaypoints(
+            routeGeometry = route.geometry,
+            stepMeters = 2_200.0,
+            maxSamples = 12
+        )
+        if (waypoints.isEmpty()) return@withContext 0
+
+        val bodies = mutableListOf<String>()
+        var done = 0
+        for (pt in waypoints) {
+            val chunkBounds = BoundingBox(
+                minLat = pt.latitude - 0.006,
+                minLon = pt.longitude - 0.009,
+                maxLat = pt.latitude + 0.006,
+                maxLon = pt.longitude + 0.009
+            )
+            val body = fetchOverpassRaw(buildCityRoadsOverpassQuery(chunkBounds), timeoutMs = 8_000)
+                ?: fetchOsmMapRaw(chunkBounds)
+            if (!body.isNullOrBlank()) {
+                bodies.add(body)
+                val cameras = RouteSpeedCameraLoader.parseSpeedCamerasJson(body)
+                if (cameras.isNotEmpty()) speedCameraLoader.recordHarvestedCameras(cameras)
+            }
+            done++
+            onProgress(RoadGraphDownloadProgress(done, waypoints.size, 0, "Коридор маршрута"))
+        }
+        val added = roadGraphStore.ingestBatchOsmMapJsons(bodies)
+        onProgress(RoadGraphDownloadProgress(waypoints.size, waypoints.size, added, "Коридор маршрута"))
+        added
+    }
+
+    private fun fetchOsmMapRaw(bounds: BoundingBox): String? {
+        val compact = clampBounds(bounds, MAX_OSM_LAT_SPAN, MAX_OSM_LON_SPAN)
+        val url = "https://api.openstreetmap.org/api/0.6/map.json?" +
+            "bbox=${compact.minLon},${compact.minLat},${compact.maxLon},${compact.maxLat}"
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = 9_000
+                setRequestProperty("User-Agent", OSM_USER_AGENT)
+                setRequestProperty("Accept", "application/json")
+            }
+            if (connection.responseCode !in 200..299) return null
+            connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun fetchOverpassRaw(query: String, timeoutMs: Int = 6_000): String? {
+        val body = "data=" + URLEncoder.encode(query, "UTF-8")
+        for (endpoint in OVERPASS_ENDPOINTS) {
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 3_500
+                    readTimeout = timeoutMs
+                    setRequestProperty("User-Agent", OSM_USER_AGENT)
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                }
+                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                if (connection.responseCode !in 200..299) continue
+                val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                if (text.isNotBlank()) return text
+            } catch (_: Throwable) {
+                // Continue to next mirror.
+            } finally {
+                connection?.disconnect()
+            }
+        }
+        return null
+    }
+
+    private fun matchesAlongCategory(place: MapPlace, category: AlongRouteCategory): Boolean =
+        when (category) {
+            AlongRouteCategory.FUEL -> place.categoryKey == "fuel" || place.filterGroup == PlaceFilterGroup.FUEL
+            AlongRouteCategory.FOOD -> place.categoryKey in setOf("cafe", "restaurant", "fast_food") || place.filterGroup == PlaceFilterGroup.FOOD
+            AlongRouteCategory.PHARMACY -> place.categoryKey == "pharmacy"
+            AlongRouteCategory.PARKING -> place.categoryKey == "parking"
+        }
+
+    private fun computeCorridorBounds(
+        points: List<GeoPoint>,
+        padDegrees: Double,
+        maxSpan: Double
+    ): BoundingBox {
+        var minLat = Double.MAX_VALUE
+        var maxLat = -Double.MAX_VALUE
+        var minLon = Double.MAX_VALUE
+        var maxLon = -Double.MAX_VALUE
+        for (p in points) {
+            if (p.latitude < minLat) minLat = p.latitude
+            if (p.latitude > maxLat) maxLat = p.latitude
+            if (p.longitude < minLon) minLon = p.longitude
+            if (p.longitude > maxLon) maxLon = p.longitude
+        }
+        return clampBounds(
+            BoundingBox(
+                minLat = minLat - padDegrees,
+                minLon = minLon - padDegrees,
+                maxLat = maxLat + padDegrees,
+                maxLon = maxLon + padDegrees
+            ),
+            maxLatSpan = maxSpan,
+            maxLonSpan = maxSpan
+        )
     }
 
     /**
@@ -230,6 +459,20 @@ class OverpassPoiLoader @Inject constructor(
             append("node[\"name\"][\"amenity\"]($bbox);")
             append("node[\"name\"][\"tourism\"]($bbox);")
             append(");out $limit;")
+        }
+
+        fun buildAlongRouteQuery(bbox: String, category: AlongRouteCategory): String = buildString {
+            append("[out:json][timeout:8];(")
+            append("node${category.osmTagRegex}($bbox);")
+            append("way${category.osmTagRegex}($bbox);")
+            append(");out center 80;")
+        }
+
+        fun buildCityRoadsOverpassQuery(bounds: BoundingBox): String {
+            val bbox = "${bounds.minLat},${bounds.minLon},${bounds.maxLat},${bounds.maxLon}"
+            return "[out:json][timeout:12];(" +
+                "way[\"highway\"~\"motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street|service\"]($bbox);" +
+                ");out body;>;out skel qt;"
         }
 
         /**

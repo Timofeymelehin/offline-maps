@@ -23,9 +23,12 @@ import com.offlinemaps.core.contract.TrackRecorder
 import com.offlinemaps.core.contract.WearSyncTransport
 import com.offlinemaps.core.geo.GeoMath
 import com.offlinemaps.core.geo.OffRouteDetector
+import com.offlinemaps.core.geo.RoadSpeedLimitInfo
+import com.offlinemaps.core.geo.RouteCorridorMatcher
 import com.offlinemaps.core.geo.RulerCalculator
 import com.offlinemaps.core.geo.SpeedCameraAlert
 import com.offlinemaps.core.geo.SpeedCameraAlertDetector
+import com.offlinemaps.core.geo.SpeedLimitEvaluator
 import com.offlinemaps.core.model.BoundingBox
 import com.offlinemaps.core.model.CachedPlace
 import com.offlinemaps.core.model.GeoPoint
@@ -49,6 +52,7 @@ import com.offlinemaps.phone.map.AreaDownloadEvent
 import com.offlinemaps.phone.map.MapLayerStyle
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
 import com.offlinemaps.phone.nav.VoiceNavigator
+import com.offlinemaps.phone.places.AlongRouteCategory
 import com.offlinemaps.phone.places.MapPlace
 import com.offlinemaps.phone.places.NominatimPlaceSearcher
 import com.offlinemaps.phone.places.OverpassPoiLoader
@@ -57,6 +61,7 @@ import com.offlinemaps.phone.places.PlaceDetails
 import com.offlinemaps.phone.places.PlaceDetailsCodec
 import com.offlinemaps.phone.places.PlaceFilterGroup
 import com.offlinemaps.phone.places.PlacePhotoResolver
+import com.offlinemaps.phone.places.RoadGraphDownloadProgress
 import com.offlinemaps.phone.places.RouteSpeedCameraLoader
 import com.offlinemaps.phone.traffic.TrafficConfig
 import com.offlinemaps.phone.traffic.TrafficPreferences
@@ -110,7 +115,13 @@ data class MapUiState(
     val selectedRouteIndex: Int = 0,
     val routeViaPoints: List<MapPlace> = emptyList(),
     val routeSpeedCameras: List<Waypoint> = emptyList(),
+    val alongRouteCategory: AlongRouteCategory? = null,
+    val alongRouteResults: List<Pair<MapPlace, Double>> = emptyList(),
+    val isLoadingAlongRoute: Boolean = false,
+    val offlineRoadNodesCount: Int = 0,
     val offlineRoadEdgesCount: Int = 0,
+    val offlineRoadGraphBytes: Long = 0L,
+    val roadGraphDownloadProgress: RoadGraphDownloadProgress? = null,
     val cachedRoutes: List<SavedRoute> = emptyList(),
     val selectedRoutingProfile: RoutingProfile = RoutingProfile.CAR,
     val isNavigatingRoute: Boolean = false,
@@ -123,6 +134,8 @@ data class MapUiState(
     val workSlot: CachedPlace? = null,
     val parkingSlot: CachedPlace? = null,
     val speedCameraAlert: SpeedCameraAlert? = null,
+    val roadSpeedLimit: RoadSpeedLimitInfo? = null,
+    val speedLimitToleranceKmh: Int = 15,
     val speedKmh: Int = 0,
     val lastGpxMessage: String? = null,
     val followUser: Boolean = true,
@@ -155,12 +168,14 @@ class MapViewModel @Inject constructor(
     private val wearSync: WearSyncTransport
 ) : ViewModel(), SensorEventListener {
 
+    private val navPrefs = context.getSharedPreferences("nav_prefs", Context.MODE_PRIVATE)
     private val initialTraffic = trafficPreferences.load()
     private val _uiState = MutableStateFlow(
         MapUiState(
             trafficConfig = initialTraffic,
             trafficTileUrl = initialTraffic.resolveTileUrlTemplate(),
-            trafficIncidentTileUrl = initialTraffic.resolveIncidentTileUrlTemplate()
+            trafficIncidentTileUrl = initialTraffic.resolveIncidentTileUrlTemplate(),
+            speedLimitToleranceKmh = navPrefs.getInt("speed_limit_tolerance_kmh", 15)
         )
     )
     val uiState: StateFlow<MapUiState> = _uiState.asStateFlow()
@@ -176,8 +191,11 @@ class MapViewModel @Inject constructor(
     private var enrichPlaceJob: Job? = null
     private var searchJob: Job? = null
     private var camerasLoadJob: Job? = null
+    private var alongRouteJob: Job? = null
+    private var roadGraphDownloadJob: Job? = null
     private var lastFetchedPoiCenter: GeoPoint? = null
     private var lastOffRouteRerouteMs: Long = 0L
+    private var lastSpeedWarningMs: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -225,8 +243,14 @@ class MapViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            val (_, edges) = roadGraphStore.getStats()
-            _uiState.update { it.copy(offlineRoadEdgesCount = edges) }
+            val stats = roadGraphStore.getDetailedStats()
+            _uiState.update {
+                it.copy(
+                    offlineRoadNodesCount = stats.nodesCount,
+                    offlineRoadEdgesCount = stats.edgesCount,
+                    offlineRoadGraphBytes = stats.fileSizeBytes
+                )
+            }
         }
         viewModelScope.launch {
             savedNavigationBus.events.collect { event ->
@@ -365,17 +389,115 @@ class MapViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(lastGpxMessage = "Загрузка графа дорог…") }
             val added = overpassPoiLoader.downloadRoadGraphArea(bounds)
-            val (_, totalEdges) = roadGraphStore.getStats()
+            val stats = roadGraphStore.getDetailedStats()
             _uiState.update {
                 it.copy(
-                    offlineRoadEdgesCount = totalEdges,
+                    offlineRoadNodesCount = stats.nodesCount,
+                    offlineRoadEdgesCount = stats.edgesCount,
+                    offlineRoadGraphBytes = stats.fileSizeBytes,
                     lastGpxMessage = if (added > 0) {
-                        "Добавлено $added уч. дорог (всего $totalEdges для офлайн-маршрутов)"
+                        "Добавлено $added уч. дорог (всего ${stats.edgesCount} для офлайн-маршрутов)"
                     } else {
-                        "Граф дорог актуален или нет сети (всего $totalEdges уч.)"
+                        "Граф дорог актуален или нет сети (всего ${stats.edgesCount} уч.)"
                     }
                 )
             }
+        }
+    }
+
+    fun downloadCityRoadGraph(center: GeoPoint) {
+        roadGraphDownloadJob?.cancel()
+        roadGraphDownloadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    roadGraphDownloadProgress = RoadGraphDownloadProgress(0, 1, 0, "Дороги города"),
+                    lastGpxMessage = "Загрузка дорожного графа города…"
+                )
+            }
+            val added = try {
+                overpassPoiLoader.downloadCityRoadGraph(center) { prog ->
+                    _uiState.update { it.copy(roadGraphDownloadProgress = prog) }
+                }
+            } finally {
+                _uiState.update { it.copy(roadGraphDownloadProgress = null) }
+            }
+            val stats = roadGraphStore.getDetailedStats()
+            _uiState.update {
+                it.copy(
+                    offlineRoadNodesCount = stats.nodesCount,
+                    offlineRoadEdgesCount = stats.edgesCount,
+                    offlineRoadGraphBytes = stats.fileSizeBytes,
+                    lastGpxMessage = if (added > 0) {
+                        "Город загружен: +$added уч. (всего ${stats.edgesCount} уч.)"
+                    } else {
+                        "Новые дороги не добавлены (всего ${stats.edgesCount} уч.)"
+                    }
+                )
+            }
+        }
+    }
+
+    fun downloadActiveRouteCorridorRoads() {
+        val route = _uiState.value.previewRoute ?: return
+        roadGraphDownloadJob?.cancel()
+        roadGraphDownloadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    roadGraphDownloadProgress = RoadGraphDownloadProgress(0, 1, 0, "Коридор маршрута"),
+                    lastGpxMessage = "Загрузка дорог вдоль маршрута…"
+                )
+            }
+            val added = try {
+                overpassPoiLoader.downloadCorridorRoadGraph(route) { prog ->
+                    _uiState.update { it.copy(roadGraphDownloadProgress = prog) }
+                }
+            } finally {
+                _uiState.update { it.copy(roadGraphDownloadProgress = null) }
+            }
+            val stats = roadGraphStore.getDetailedStats()
+            _uiState.update {
+                it.copy(
+                    offlineRoadNodesCount = stats.nodesCount,
+                    offlineRoadEdgesCount = stats.edgesCount,
+                    offlineRoadGraphBytes = stats.fileSizeBytes,
+                    lastGpxMessage = if (added > 0) {
+                        "Коридор загружен: +$added уч. (всего ${stats.edgesCount} уч.)"
+                    } else {
+                        "Коридор актуален или нет сети (всего ${stats.edgesCount} уч.)"
+                    }
+                )
+            }
+        }
+    }
+
+    fun clearOfflineRoadGraph() {
+        viewModelScope.launch {
+            roadGraphStore.clearGraph()
+            _uiState.update {
+                it.copy(
+                    offlineRoadNodesCount = 0,
+                    offlineRoadEdgesCount = 0,
+                    offlineRoadGraphBytes = 0L,
+                    roadSpeedLimit = null,
+                    lastGpxMessage = "Кэш офлайн-дорог очищен"
+                )
+            }
+        }
+    }
+
+    fun cycleSpeedLimitTolerance() {
+        val next = when (_uiState.value.speedLimitToleranceKmh) {
+            0 -> 10
+            10 -> 15
+            15 -> 20
+            else -> 0
+        }
+        navPrefs.edit().putInt("speed_limit_tolerance_kmh", next).apply()
+        _uiState.update {
+            it.copy(
+                speedLimitToleranceKmh = next,
+                lastGpxMessage = "Порог превышения: +$next км/ч"
+            )
         }
     }
 
@@ -641,11 +763,26 @@ class MapViewModel @Inject constructor(
                     if (cameraAlert != null && _uiState.value.isNavigatingRoute) {
                         voiceNavigator.speak("Впереди камера скорости через ${cameraAlert.distanceMeters.roundToInt()} метров")
                     }
+                    val limitInfo = SpeedLimitEvaluator.findCurrentLimit(
+                        point = fix.point,
+                        graph = roadGraphStore.getGraph(),
+                        speedKmh = speedKmh,
+                        toleranceKmh = _uiState.value.speedLimitToleranceKmh
+                    )
+                    val nowMs = System.currentTimeMillis()
+                    if (limitInfo?.isExceeding == true &&
+                        (_uiState.value.isNavigatingRoute || speedKmh >= 25) &&
+                        nowMs - lastSpeedWarningMs > 20_000L
+                    ) {
+                        lastSpeedWarningMs = nowMs
+                        voiceNavigator.speak("Превышение скорости. Ограничение ${limitInfo.limitKmh}")
+                    }
                     _uiState.update {
                         it.copy(
                             currentLocation = fix,
                             speedKmh = speedKmh,
-                            speedCameraAlert = cameraAlert
+                            speedCameraAlert = cameraAlert,
+                            roadSpeedLimit = limitInfo
                         )
                     }
                     handleNavigationTick(fix, speedKmh)
@@ -985,6 +1122,7 @@ class MapViewModel @Inject constructor(
     fun clearSelectedPlace() {
         enrichPlaceJob?.cancel()
         camerasLoadJob?.cancel()
+        alongRouteJob?.cancel()
         viewModelScope.launch { routeCache.clearActiveRoute() }
         _uiState.update {
             it.copy(
@@ -995,6 +1133,9 @@ class MapViewModel @Inject constructor(
                 selectedRouteIndex = 0,
                 routeViaPoints = emptyList(),
                 routeSpeedCameras = emptyList(),
+                alongRouteCategory = null,
+                alongRouteResults = emptyList(),
+                isLoadingAlongRoute = false,
                 isNavigatingRoute = false,
                 speedCameraAlert = null
             )
@@ -1347,8 +1488,84 @@ class MapViewModel @Inject constructor(
         }
     }
 
+    fun searchAlongRoute(category: AlongRouteCategory) {
+        val route = _uiState.value.previewRoute ?: return
+        if (_uiState.value.alongRouteCategory == category) {
+            alongRouteJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    alongRouteCategory = null,
+                    alongRouteResults = emptyList(),
+                    isLoadingAlongRoute = false
+                )
+            }
+            return
+        }
+        alongRouteJob?.cancel()
+        alongRouteJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    alongRouteCategory = category,
+                    alongRouteResults = emptyList(),
+                    isLoadingAlongRoute = true
+                )
+            }
+            try {
+                var minLat = Double.MAX_VALUE
+                var maxLat = -Double.MAX_VALUE
+                var minLon = Double.MAX_VALUE
+                var maxLon = -Double.MAX_VALUE
+                for (p in route.geometry) {
+                    if (p.latitude < minLat) minLat = p.latitude
+                    if (p.latitude > maxLat) maxLat = p.latitude
+                    if (p.longitude < minLon) minLon = p.longitude
+                    if (p.longitude > maxLon) maxLon = p.longitude
+                }
+                val padBounds = BoundingBox(minLat - 0.008, minLon - 0.008, maxLat + 0.008, maxLon + 0.008)
+                val cachedOffline = placeIndex.getPlacesInBounds(padBounds, limit = 300).map { it.toMapPlace() }
+                val offlinePool = (cachedOffline + _uiState.value.mapPois).distinctBy { it.id }
+
+                val initialOfflineMatches = offlinePool.mapNotNull { place ->
+                    val m = RouteCorridorMatcher.matchPointToRoute(place.point, route.geometry) ?: return@mapNotNull null
+                    if (m.distanceFromRouteMeters <= 500.0 && place.filterGroup == category.filterGroup) {
+                        place to m.distanceAlongRouteMeters
+                    } else null
+                }.sortedBy { it.second }
+                if (initialOfflineMatches.isNotEmpty()) {
+                    _uiState.update { it.copy(alongRouteResults = initialOfflineMatches) }
+                }
+
+                val results = overpassPoiLoader.fetchAlongRoutePois(
+                    route = route,
+                    category = category,
+                    offlinePool = offlinePool
+                )
+                if (results.isNotEmpty()) {
+                    placeIndex.indexPlaces(
+                        results.map { (p, _) ->
+                            CachedPlace(
+                                id = p.id,
+                                name = p.name,
+                                categoryKey = p.categoryKey,
+                                categoryLabelRu = p.categoryLabelRu,
+                                point = p.point,
+                                subtitle = p.subtitle
+                            )
+                        }
+                    )
+                }
+                if (_uiState.value.alongRouteCategory == category) {
+                    _uiState.update { it.copy(alongRouteResults = results) }
+                }
+            } finally {
+                _uiState.update { it.copy(isLoadingAlongRoute = false) }
+            }
+        }
+    }
+
     fun stopRouteNavigation() {
         camerasLoadJob?.cancel()
+        alongRouteJob?.cancel()
         viewModelScope.launch { routeCache.clearActiveRoute() }
         _uiState.update {
             it.copy(
@@ -1358,6 +1575,9 @@ class MapViewModel @Inject constructor(
                 selectedRouteIndex = 0,
                 routeViaPoints = emptyList(),
                 routeSpeedCameras = emptyList(),
+                alongRouteCategory = null,
+                alongRouteResults = emptyList(),
+                isLoadingAlongRoute = false,
                 speedCameraAlert = null
             )
         }

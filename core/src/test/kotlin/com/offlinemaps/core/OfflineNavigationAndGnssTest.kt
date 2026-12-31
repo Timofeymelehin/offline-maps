@@ -4,7 +4,12 @@ import com.offlinemaps.core.filter.KalmanLocationFilter
 import com.offlinemaps.core.geo.DouglasPeucker
 import com.offlinemaps.core.geo.GeoMath
 import com.offlinemaps.core.geo.NmeaGsvParser
+import com.offlinemaps.core.geo.RouteCorridorMatcher
+import com.offlinemaps.core.geo.SpeedLimitEvaluator
 import com.offlinemaps.core.geo.TrackDeltaEncoder
+import com.offlinemaps.core.routing.OfflineRoadGraphData
+import com.offlinemaps.core.routing.RoadGraphEdge
+import com.offlinemaps.core.routing.RoadGraphNode
 import com.offlinemaps.core.gpx.GpxCodec
 import com.offlinemaps.core.model.ConstellationCounts
 import com.offlinemaps.core.model.GeoPoint
@@ -187,5 +192,59 @@ class OfflineNavigationAndGnssTest {
         // Target at 350 deg, watch facing 10 deg -> arrow should turn -20 deg left.
         val left = GeoMath.relativeBearingDegrees(targetBearing = 350f, deviceHeading = 10f)
         assertEquals(-20f, left, 0.01f)
+    }
+
+    @Test
+    fun speedLimitEvaluatorSnapsToCarRoadAndChecksTolerance() {
+        val graph = OfflineRoadGraphData(
+            nodes = listOf(
+                RoadGraphNode(1L, 56.3200, 44.0000),
+                RoadGraphNode(2L, 56.3220, 44.0000),
+                RoadGraphNode(3L, 56.3200, 44.00005),
+                RoadGraphNode(4L, 56.3220, 44.00005)
+            ),
+            edges = listOf(
+                RoadGraphEdge(1L, 2L, 222.0, "primary", "ул. Минина", maxSpeedKmh = 60),
+                // Footway closer to probe point must be ignored
+                RoadGraphEdge(3L, 4L, 222.0, "footway", "Тротуар", maxSpeedKmh = 10)
+            )
+        )
+        val probe = GeoPoint(56.3210, 44.00004)
+        val ok = SpeedLimitEvaluator.findCurrentLimit(probe, graph, speedKmh = 72, toleranceKmh = 15)
+        assertNotNull(ok)
+        assertEquals(60, ok!!.limitKmh)
+        assertEquals("ул. Минина", ok.roadName)
+        assertEquals(false, ok.isExceeding)
+        assertEquals(12, ok.excessKmh)
+
+        val over = SpeedLimitEvaluator.findCurrentLimit(probe, graph, speedKmh = 78, toleranceKmh = 15)
+        assertNotNull(over)
+        assertEquals(true, over!!.isExceeding)
+        assertEquals(18, over.excessKmh)
+    }
+
+    @Test
+    fun routeCorridorMatcherComputesDetourAlongDistanceAndSamples() {
+        val route = listOf(
+            GeoPoint(56.3200, 44.0000),
+            GeoPoint(56.3300, 44.0000),
+            GeoPoint(56.3400, 44.0000)
+        )
+        // Roughly halfway up the first segment (~555 m), slightly east (~124 m)
+        val match = RouteCorridorMatcher.matchPointToRoute(GeoPoint(56.3250, 44.0020), route)
+        assertNotNull(match)
+        assertTrue("Expected detour ~124 m, got ${match!!.distanceFromRouteMeters}", match.distanceFromRouteMeters in 100.0..150.0)
+        assertTrue("Expected along ~555 m, got ${match.distanceAlongRouteMeters}", match.distanceAlongRouteMeters in 500.0..620.0)
+
+        // Second segment midpoint (~1667 m)
+        val match2 = RouteCorridorMatcher.matchPointToRoute(GeoPoint(56.3350, 44.0000), route)
+        assertNotNull(match2)
+        assertTrue("Expected along ~1667 m, got ${match2!!.distanceAlongRouteMeters}", match2.distanceAlongRouteMeters in 1600.0..1750.0)
+
+        // Sampling always includes start and end and respects maxSamples
+        val samples = RouteCorridorMatcher.sampleRouteWaypoints(route, stepMeters = 600.0, maxSamples = 5)
+        assertTrue(samples.size in 2..5)
+        assertEquals(route.first(), samples.first())
+        assertEquals(route.last(), samples.last())
     }
 }

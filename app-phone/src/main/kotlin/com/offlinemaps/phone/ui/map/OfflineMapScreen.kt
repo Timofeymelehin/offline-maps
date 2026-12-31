@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.RectF
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -153,6 +154,8 @@ import com.offlinemaps.core.contract.RecordingState
 import com.offlinemaps.core.geo.GeoMath
 import com.offlinemaps.core.geo.OpenState
 import com.offlinemaps.core.geo.OpeningHoursEvaluator
+import com.offlinemaps.core.geo.RoadSpeedLimitInfo
+import com.offlinemaps.phone.places.AlongRouteCategory
 import com.offlinemaps.core.model.BoundingBox
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.GnssStatusInfo
@@ -778,6 +781,30 @@ fun OfflineMapScreen(
                 )
             }
 
+            state.roadGraphDownloadProgress?.let { prog ->
+                val frac = if (prog.totalTiles > 0) prog.completedTiles.toFloat() / prog.totalTiles else 0f
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                    tonalElevation = 4.dp
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Text(
+                            text = "${prog.label}: ${prog.completedTiles}/${prog.totalTiles}",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        if (prog.totalTiles <= 1 && prog.completedTiles == 0) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { frac.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+            }
             state.areaDownloadProgress?.let { progress ->
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -950,12 +977,17 @@ fun OfflineMapScreen(
                     routeAlternatives = state.routeAlternatives,
                     selectedRouteIndex = state.selectedRouteIndex,
                     viaPoints = state.routeViaPoints,
+                    alongRouteCategory = state.alongRouteCategory,
+                    alongRouteResults = state.alongRouteResults,
+                    isLoadingAlongRoute = state.isLoadingAlongRoute,
                     routingProfile = state.selectedRoutingProfile,
                     isNavigating = state.isNavigatingRoute,
                     onLoadPhoto = viewModel::loadPlacePhoto,
                     onSave = viewModel::saveSelectedPlace,
                     onRoute = { viewModel.buildOfflineRouteTo(selectedPlace) },
                     onSelectAlternative = viewModel::selectAlternativeRoute,
+                    onSelectAlongRouteCategory = viewModel::searchAlongRoute,
+                    onAddViaPoint = viewModel::addViaPointToRoute,
                     onRemoveViaPoint = viewModel::removeViaPoint,
                     onChangeProfile = viewModel::changeRoutingProfile,
                     onStartNav = {
@@ -984,6 +1016,14 @@ fun OfflineMapScreen(
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (state.roadSpeedLimit != null || state.isNavigatingRoute || state.speedKmh >= 5) {
+                    SpeedLimitAndSpeedBadge(
+                        speedKmh = state.speedKmh,
+                        limitInfo = state.roadSpeedLimit,
+                        toleranceKmh = state.speedLimitToleranceKmh,
+                        onCycleTolerance = viewModel::cycleSpeedLimitTolerance
+                    )
+                }
                 ScaleBar(
                     latitude = state.currentLocation?.point?.latitude ?: 55.75,
                     zoom = currentZoom
@@ -1098,11 +1138,38 @@ fun OfflineMapScreen(
                     }
                     HorizontalDivider()
                     Text(
-                        text = "Офлайн-граф дорог (A*): ${state.offlineRoadEdgesCount} уч.",
+                        text = "Офлайн-граф дорог (A*): ${state.offlineRoadEdgesCount} уч., ${state.offlineRoadNodesCount} узл. • ${formatBytes(state.offlineRoadGraphBytes)}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    FilledTonalButton(
+                    Button(
+                        onClick = {
+                            val center = state.currentLocation?.point ?: mapCenterPoint(mapInstance)
+                            if (center != null) {
+                                viewModel.downloadCityRoadGraph(center)
+                            }
+                            showLayersDialog = false
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.CloudDownload, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Скачать дороги города (~8×8 км)")
+                    }
+                    if (state.previewRoute != null) {
+                        FilledTonalButton(
+                            onClick = {
+                                viewModel.downloadActiveRouteCorridorRoads()
+                                showLayersDialog = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Directions, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Скачать коридор маршрута")
+                        }
+                    }
+                    OutlinedButton(
                         onClick = {
                             visibleBoundingBox(mapInstance)?.let { bounds ->
                                 viewModel.downloadOfflineRoadGraphHere(bounds)
@@ -1111,9 +1178,18 @@ fun OfflineMapScreen(
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Default.CloudDownload, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Скачать дороги здесь")
+                        Text("Скачать текущий экран")
+                    }
+                    if (state.offlineRoadEdgesCount > 0) {
+                        TextButton(
+                            onClick = {
+                                viewModel.clearOfflineRoadGraph()
+                                showLayersDialog = false
+                            },
+                            modifier = Modifier.align(Alignment.End)
+                        ) {
+                            Text("Очистить кэш дорог", color = MaterialTheme.colorScheme.error)
+                        }
                     }
                 }
             },
@@ -1201,12 +1277,17 @@ private fun SelectedPlaceCard(
     routeAlternatives: List<OfflineRoute>,
     selectedRouteIndex: Int,
     viaPoints: List<MapPlace>,
+    alongRouteCategory: AlongRouteCategory?,
+    alongRouteResults: List<Pair<MapPlace, Double>>,
+    isLoadingAlongRoute: Boolean,
     routingProfile: RoutingProfile,
     isNavigating: Boolean,
     onLoadPhoto: suspend (String) -> Bitmap?,
     onSave: () -> Unit,
     onRoute: () -> Unit,
     onSelectAlternative: (Int) -> Unit,
+    onSelectAlongRouteCategory: (AlongRouteCategory) -> Unit,
+    onAddViaPoint: (MapPlace) -> Unit,
     onRemoveViaPoint: (Int) -> Unit,
     onChangeProfile: (RoutingProfile) -> Unit,
     onStartNav: () -> Unit,
@@ -1542,6 +1623,79 @@ private fun SelectedPlaceCard(
                             )
                         }
                     }
+                }
+
+                // Along-route POI search («По пути»)
+                Text(
+                    text = "По пути:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AlongRouteCategory.entries.forEach { cat ->
+                        val selected = alongRouteCategory == cat
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectAlongRouteCategory(cat) },
+                            label = { Text(cat.labelRu, style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = categoryIcon(cat.filterGroup),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        )
+                    }
+                }
+                if (isLoadingAlongRoute) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                    )
+                }
+                if (alongRouteCategory != null && alongRouteResults.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        alongRouteResults.take(6).forEach { (poi, distAlong) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = poi.name,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "через ${formatDistance(distAlong)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(onClick = { onAddViaPoint(poi) }) {
+                                    Text("+ Заезд", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                } else if (alongRouteCategory != null && !isLoadingAlongRoute) {
+                    Text(
+                        text = "В радиусе 500 м от маршрута ничего не найдено",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
@@ -2021,6 +2175,68 @@ private fun formatDistance(meters: Double): String = if (meters >= 1000.0) {
     String.format(Locale.US, "%.1f км", meters / 1000.0)
 } else {
     "${meters.roundToInt()} м"
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f МБ", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> "${bytes / 1024L} КБ"
+    else -> "$bytes Б"
+}
+
+@Composable
+private fun SpeedLimitAndSpeedBadge(
+    speedKmh: Int,
+    limitInfo: RoadSpeedLimitInfo?,
+    toleranceKmh: Int,
+    onCycleTolerance: () -> Unit
+) {
+    val isExceeding = limitInfo?.isExceeding == true
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.clickable(onClick = onCycleTolerance)
+    ) {
+        limitInfo?.let { info ->
+            Surface(
+                shape = CircleShape,
+                color = if (isExceeding) Color(0xFFD32F2F) else Color.White,
+                border = BorderStroke(4.dp, Color(0xFFD32F2F)),
+                shadowElevation = 6.dp,
+                modifier = Modifier.size(46.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = info.limitKmh.toString(),
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = if (isExceeding) Color.White else Color.Black,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (isExceeding) Color(0xFFD32F2F) else Color.Black.copy(alpha = 0.72f),
+            shadowElevation = 4.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "$speedKmh км/ч",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = Color.White
+                )
+                Text(
+                    text = "+$toleranceKmh",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.78f)
+                )
+            }
+        }
+    }
 }
 
 @Composable

@@ -1,7 +1,10 @@
 package com.offlinemaps.phone
 
+import com.offlinemaps.core.model.BoundingBox
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.Waypoint
+import com.offlinemaps.data.repository.LocalRoadGraphStore
+import com.offlinemaps.phone.places.AlongRouteCategory
 import com.offlinemaps.phone.places.MapPlace
 import com.offlinemaps.phone.places.NominatimPlaceSearcher
 import com.offlinemaps.phone.places.OverpassPoiLoader
@@ -749,5 +752,35 @@ class PlacesAndOverpassTest {
             cfg.resolveIncidentTileUrlTemplate()
         )
         assertNull(TrafficConfig(providerMode = TrafficProviderMode.LOCAL_ONLY).resolveIncidentTileUrlTemplate())
+    }
+
+    @Test
+    fun parseRussianMaxSpeedHandlesTagsAndFallbacks() {
+        assertEquals(0, LocalRoadGraphStore.parseRussianMaxSpeed("60", "footway"))
+        assertEquals(110, LocalRoadGraphStore.parseRussianMaxSpeed("RU:motorway", "primary"))
+        assertEquals(90, LocalRoadGraphStore.parseRussianMaxSpeed("RU:rural", "secondary"))
+        assertEquals(60, LocalRoadGraphStore.parseRussianMaxSpeed("RU:urban", "residential"))
+        assertEquals(20, LocalRoadGraphStore.parseRussianMaxSpeed("RU:living_zone", "residential"))
+        assertEquals(40, LocalRoadGraphStore.parseRussianMaxSpeed("40 km/h", "tertiary"))
+        assertEquals(110, LocalRoadGraphStore.parseRussianMaxSpeed(null, "motorway"))
+        assertEquals(90, LocalRoadGraphStore.parseRussianMaxSpeed(null, "trunk"))
+        assertEquals(20, LocalRoadGraphStore.parseRussianMaxSpeed(null, "living_street"))
+        assertEquals(60, LocalRoadGraphStore.parseRussianMaxSpeed(null, "primary"))
+    }
+
+    @Test
+    fun alongRouteAndCityRoadOverpassQueriesAreWellFormed() {
+        val fuelQuery = OverpassPoiLoader.buildAlongRouteQuery("56.30,43.95,56.35,44.05", AlongRouteCategory.FUEL)
+        assertTrue(fuelQuery.contains("""["amenity"="fuel"]"""))
+        assertTrue(fuelQuery.contains("out center 80;"))
+
+        val foodQuery = OverpassPoiLoader.buildAlongRouteQuery("56.30,43.95,56.35,44.05", AlongRouteCategory.FOOD)
+        assertTrue(foodQuery.contains("cafe|restaurant|fast_food"))
+
+        val cityQuery = OverpassPoiLoader.buildCityRoadsOverpassQuery(
+            BoundingBox(56.28, 43.94, 56.36, 44.06)
+        )
+        assertTrue(cityQuery.contains("way[\"highway\"~"))
+        assertTrue(cityQuery.contains("out body;>;out skel qt;"))
     }
 }

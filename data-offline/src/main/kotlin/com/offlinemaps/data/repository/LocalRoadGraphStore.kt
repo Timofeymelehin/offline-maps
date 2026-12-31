@@ -20,6 +20,12 @@ import java.util.zip.GZIPOutputStream
 import javax.inject.Inject
 import javax.inject.Singleton
 
+data class RoadGraphStats(
+    val nodesCount: Int,
+    val edgesCount: Int,
+    val fileSizeBytes: Long
+)
+
 /**
  * Persistent gzip-compressed store for harvested OSM road graph data (`filesDir/routing_graphs`).
  * Enables true road-network turn-by-turn routing completely offline using [com.offlinemaps.core.routing.OfflineRoadGraphRouter].
@@ -58,6 +64,24 @@ class LocalRoadGraphStore @Inject constructor(
         return g.nodes.size to g.edges.size
     }
 
+    suspend fun getDetailedStats(): RoadGraphStats = withContext(Dispatchers.IO) {
+        val g = getGraph()
+        RoadGraphStats(
+            nodesCount = g.nodes.size,
+            edgesCount = g.edges.size,
+            fileSizeBytes = if (graphFile.exists()) graphFile.length() else 0L
+        )
+    }
+
+    suspend fun clearGraph() = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            cachedNodeMap.clear()
+            cachedEdgeMap.clear()
+            cachedGraph = OfflineRoadGraphData()
+            runCatching { graphFile.delete() }
+        }
+    }
+
     suspend fun hasRoadsNear(point: GeoPoint, maxDistanceMeters: Double = 600.0): Boolean {
         val g = getGraph()
         return g.nodes.any {
@@ -69,9 +93,15 @@ class LocalRoadGraphStore @Inject constructor(
      * Merges road ways from an official OSM 0.6 `/api/0.6/map.json` response into the local graph.
      * Returns the number of newly added road segments.
      */
-    suspend fun ingestOsmMapJson(rawJson: String): Int = withContext(Dispatchers.IO) {
-        val extracted = extractRoadsFromOsmMapJson(rawJson)
-        if (extracted.edges.isEmpty()) return@withContext 0
+    suspend fun ingestOsmMapJson(rawJson: String): Int = ingestBatchOsmMapJsons(listOf(rawJson))
+
+    /**
+     * Merges multiple OSM JSON payloads in memory under a single lock and flushes gzip to disk once.
+     */
+    suspend fun ingestBatchOsmMapJsons(rawJsons: List<String>): Int = withContext(Dispatchers.IO) {
+        if (rawJsons.isEmpty()) return@withContext 0
+        val extractedList = rawJsons.map { extractRoadsFromOsmMapJson(it) }.filter { it.edges.isNotEmpty() }
+        if (extractedList.isEmpty()) return@withContext 0
 
         mutex.withLock {
             if (cachedGraph == null) {
@@ -81,18 +111,20 @@ class LocalRoadGraphStore @Inject constructor(
             }
 
             var addedEdges = 0
-            for (n in extracted.nodes) {
-                cachedNodeMap.putIfAbsent(n.id, n)
-            }
-            for (e in extracted.edges) {
-                val key = "${e.fromId}_${e.toId}"
-                if (!cachedEdgeMap.containsKey(key)) {
-                    if (cachedEdgeMap.size >= MAX_EDGES) {
-                        val oldestKey = cachedEdgeMap.entries.firstOrNull()?.key
-                        if (oldestKey != null) cachedEdgeMap.remove(oldestKey)
+            for (extracted in extractedList) {
+                for (n in extracted.nodes) {
+                    cachedNodeMap.putIfAbsent(n.id, n)
+                }
+                for (e in extracted.edges) {
+                    val key = "${e.fromId}_${e.toId}"
+                    if (!cachedEdgeMap.containsKey(key)) {
+                        if (cachedEdgeMap.size >= MAX_EDGES) {
+                            val oldestKey = cachedEdgeMap.entries.firstOrNull()?.key
+                            if (oldestKey != null) cachedEdgeMap.remove(oldestKey)
+                        }
+                        cachedEdgeMap[key] = e
+                        addedEdges++
                     }
-                    cachedEdgeMap[key] = e
-                    addedEdges++
                 }
             }
 
@@ -141,8 +173,12 @@ class LocalRoadGraphStore @Inject constructor(
     )
 
     companion object {
-        private const val MAX_EDGES = 35_000
+        private const val MAX_EDGES = 120_000
         private val json = Json { ignoreUnknownKeys = true }
+
+        private val NON_CAR_HIGHWAYS = setOf(
+            "footway", "path", "steps", "pedestrian", "cycleway", "bridleway", "corridor"
+        )
 
         private val ROUTABLE_HIGHWAYS = setOf(
             "motorway", "motorway_link", "trunk", "trunk_link",
@@ -151,6 +187,30 @@ class LocalRoadGraphStore @Inject constructor(
             "living_street", "service", "pedestrian", "footway",
             "path", "cycleway", "steps", "track"
         )
+
+        fun parseRussianMaxSpeed(rawTag: String?, highway: String): Int {
+            val hw = highway.lowercase().trim()
+            if (hw in NON_CAR_HIGHWAYS) return 0
+
+            val tag = rawTag?.trim().orEmpty()
+            if (tag.isNotEmpty()) {
+                when (tag.uppercase()) {
+                    "RU:MOTORWAY" -> return 110
+                    "RU:RURAL" -> return 90
+                    "RU:URBAN" -> return 60
+                    "RU:LIVING_ZONE" -> return 20
+                }
+                val numeric = tag.filter { it.isDigit() }.toIntOrNull()
+                if (numeric != null && numeric in 5..150) return numeric
+            }
+
+            return when (hw) {
+                "motorway", "motorway_link" -> 110
+                "trunk", "trunk_link" -> 90
+                "living_street", "service" -> 20
+                else -> 60
+            }
+        }
 
         fun extractRoadsFromOsmMapJson(rawJson: String): OfflineRoadGraphData {
             val dto = runCatching { json.decodeFromString<OsmMapDto>(rawJson) }.getOrNull()
@@ -175,7 +235,7 @@ class LocalRoadGraphStore @Inject constructor(
                 val isReverseOneway = onewayTag == "-1"
                 val isOneway = onewayTag == "yes" || onewayTag == "true" || onewayTag == "1" || isReverseOneway
                 val name = el.tags["name:ru"]?.takeIf { it.isNotBlank() } ?: el.tags["name"]?.takeIf { it.isNotBlank() }
-                val maxSpeed = el.tags["maxspeed"]?.filter { it.isDigit() }?.toIntOrNull()?.coerceIn(5, 150) ?: 50
+                val maxSpeed = parseRussianMaxSpeed(el.tags["maxspeed"], highway)
 
                 val nodeSeq = if (isReverseOneway) el.nodes.reversed() else el.nodes
                 for (i in 0 until nodeSeq.size - 1) {
