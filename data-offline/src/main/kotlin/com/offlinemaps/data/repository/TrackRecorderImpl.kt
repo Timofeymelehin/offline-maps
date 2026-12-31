@@ -219,6 +219,19 @@ class TrackRecorderImpl @Inject constructor(
         }
     }
 
+    override suspend fun deleteWaypoint(waypointId: Long) = withContext(Dispatchers.IO) {
+        waypointDao.deleteWaypoint(waypointId)
+    }
+
+    override suspend fun renameWaypoint(waypointId: Long, newName: String) = withContext(Dispatchers.IO) {
+        val clean = newName.trim()
+        if (clean.isNotEmpty()) waypointDao.renameWaypoint(waypointId, clean)
+    }
+
+    override suspend fun deleteTrack(trackId: Long) = withContext(Dispatchers.IO) {
+        trackDao.deleteTrack(trackId)
+    }
+
     override fun observeTracks(): Flow<List<Track>> =
         trackDao.observeTracks().map { list -> list.map { it.toDomain() } }
 

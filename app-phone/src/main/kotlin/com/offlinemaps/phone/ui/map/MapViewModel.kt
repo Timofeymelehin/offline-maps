@@ -42,8 +42,10 @@ import com.offlinemaps.core.model.Waypoint
 import com.offlinemaps.core.sync.SyncConnectionState
 import com.offlinemaps.core.sync.SyncPacket
 import com.offlinemaps.data.location.LocationTrackingService
+import com.offlinemaps.data.repository.LocalRoadGraphStore
 import com.offlinemaps.phone.gpx.GpxSharer
 import com.offlinemaps.phone.map.AreaDownloadEvent
+import com.offlinemaps.phone.map.MapLayerStyle
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
 import com.offlinemaps.phone.nav.VoiceNavigator
 import com.offlinemaps.phone.places.MapPlace
@@ -54,9 +56,12 @@ import com.offlinemaps.phone.places.PlaceDetails
 import com.offlinemaps.phone.places.PlaceDetailsCodec
 import com.offlinemaps.phone.places.PlaceFilterGroup
 import com.offlinemaps.phone.places.PlacePhotoResolver
+import com.offlinemaps.phone.places.RouteSpeedCameraLoader
 import com.offlinemaps.phone.traffic.TrafficConfig
 import com.offlinemaps.phone.traffic.TrafficPreferences
 import com.offlinemaps.phone.traffic.TrafficProviderMode
+import com.offlinemaps.phone.ui.saved.SavedNavigationBus
+import com.offlinemaps.phone.ui.saved.SavedNavigationEvent
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
@@ -99,9 +104,15 @@ data class MapUiState(
     val searchHistory: List<SearchHistoryEntry> = emptyList(),
     val isSearchingOnline: Boolean = false,
     val previewRoute: OfflineRoute? = null,
+    val routeAlternatives: List<OfflineRoute> = emptyList(),
+    val selectedRouteIndex: Int = 0,
+    val routeViaPoints: List<MapPlace> = emptyList(),
+    val routeSpeedCameras: List<Waypoint> = emptyList(),
+    val offlineRoadEdgesCount: Int = 0,
     val cachedRoutes: List<SavedRoute> = emptyList(),
     val selectedRoutingProfile: RoutingProfile = RoutingProfile.CAR,
     val isNavigatingRoute: Boolean = false,
+    val mapLayerStyle: MapLayerStyle = MapLayerStyle.SCHEME,
     val isNightMap: Boolean = false,
     val isVoiceMuted: Boolean = false,
     val isRulerMode: Boolean = false,
@@ -113,7 +124,9 @@ data class MapUiState(
     val speedKmh: Int = 0,
     val lastGpxMessage: String? = null,
     val followUser: Boolean = true,
-    val recenterTrigger: Int = 0
+    val recenterTrigger: Int = 0,
+    val pendingCameraTarget: GeoPoint? = null,
+    val pendingCameraTrigger: Int = 0
 ) {
     val rulerDistanceMeters: Double
         get() = RulerCalculator.totalDistanceMeters(rulerPoints)
@@ -130,6 +143,9 @@ class MapViewModel @Inject constructor(
     private val placeIndex: OfflinePlaceIndexRepository,
     private val placeSearcher: NominatimPlaceSearcher,
     private val overpassPoiLoader: OverpassPoiLoader,
+    private val speedCameraLoader: RouteSpeedCameraLoader,
+    private val roadGraphStore: LocalRoadGraphStore,
+    private val savedNavigationBus: SavedNavigationBus,
     private val photoResolver: PlacePhotoResolver,
     private val voiceNavigator: VoiceNavigator,
     private val areaDownloader: MapLibreAreaDownloader,
@@ -156,6 +172,7 @@ class MapViewModel @Inject constructor(
     private var poiLoadJob: Job? = null
     private var enrichPlaceJob: Job? = null
     private var searchJob: Job? = null
+    private var camerasLoadJob: Job? = null
     private var lastFetchedPoiCenter: GeoPoint? = null
     private var lastOffRouteRerouteMs: Long = 0L
 
@@ -202,12 +219,57 @@ class MapViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
+            val (_, edges) = roadGraphStore.getStats()
+            _uiState.update { it.copy(offlineRoadEdgesCount = edges) }
+        }
+        viewModelScope.launch {
+            savedNavigationBus.events.collect { event ->
+                when (event) {
+                    is SavedNavigationEvent.ShowPlace -> {
+                        selectPlace(event.place)
+                        _uiState.update {
+                            it.copy(
+                                pendingCameraTarget = event.place.point,
+                                pendingCameraTrigger = it.pendingCameraTrigger + 1
+                            )
+                        }
+                    }
+                    is SavedNavigationEvent.OpenCachedRoute -> {
+                        val saved = event.savedRoute
+                        val dest = MapPlace(
+                            id = "cached_${saved.id}",
+                            name = saved.destinationName,
+                            categoryKey = "poi",
+                            categoryLabelRu = "Кэшированный маршрут",
+                            filterGroup = PlaceFilterGroup.SAVED,
+                            point = saved.destination,
+                            isSavedWaypoint = true
+                        )
+                        _uiState.update {
+                            it.copy(
+                                selectedPlace = dest,
+                                previewRoute = saved.route,
+                                routeAlternatives = listOf(saved.route),
+                                selectedRouteIndex = 0,
+                                selectedRoutingProfile = saved.profile,
+                                pendingCameraTarget = saved.destination,
+                                pendingCameraTrigger = it.pendingCameraTrigger + 1
+                            )
+                        }
+                        refreshRouteCameras(saved.route)
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
             // Restore active cached route automatically on launch (works 100% offline!).
             routeCache.observeActiveRoute().collect { active ->
                 if (active != null && _uiState.value.previewRoute == null) {
                     _uiState.update {
                         it.copy(
                             previewRoute = active.route,
+                            routeAlternatives = listOf(active.route),
+                            selectedRouteIndex = 0,
                             selectedRoutingProfile = active.profile,
                             selectedPlace = MapPlace(
                                 id = "cached_${active.id}",
@@ -220,6 +282,7 @@ class MapViewModel @Inject constructor(
                             )
                         )
                     }
+                    refreshRouteCameras(active.route)
                 }
             }
         }
@@ -280,13 +343,41 @@ class MapViewModel @Inject constructor(
         }
     }
 
-    fun toggleNightMap() {
+    fun setMapLayerStyle(style: MapLayerStyle) {
         _uiState.update {
             it.copy(
-                isNightMap = !it.isNightMap,
-                lastGpxMessage = if (!it.isNightMap) "Ночной режим карты" else "Дневной режим карты"
+                mapLayerStyle = style,
+                isNightMap = style == MapLayerStyle.NIGHT,
+                lastGpxMessage = "Слой карты: ${style.labelRu}"
             )
         }
+    }
+
+    fun downloadOfflineRoadGraphHere(bounds: BoundingBox) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(lastGpxMessage = "Загрузка графа дорог…") }
+            val added = overpassPoiLoader.downloadRoadGraphArea(bounds)
+            val (_, totalEdges) = roadGraphStore.getStats()
+            _uiState.update {
+                it.copy(
+                    offlineRoadEdgesCount = totalEdges,
+                    lastGpxMessage = if (added > 0) {
+                        "Добавлено $added уч. дорог (всего $totalEdges для офлайн-маршрутов)"
+                    } else {
+                        "Граф дорог актуален или нет сети (всего $totalEdges уч.)"
+                    }
+                )
+            }
+        }
+    }
+
+    fun toggleNightMap() {
+        val next = if (_uiState.value.mapLayerStyle == MapLayerStyle.NIGHT) {
+            MapLayerStyle.SCHEME
+        } else {
+            MapLayerStyle.NIGHT
+        }
+        setMapLayerStyle(next)
     }
 
     fun toggleVoiceMute() {
@@ -400,7 +491,7 @@ class MapViewModel @Inject constructor(
                 lastGpxMessage = when {
                     !updated.isEnabled -> "Слой пробок выключен"
                     tileUrl != null -> "Онлайн-пробки включены"
-                    else -> "Пробки: офлайн-режим (настройте ключ TomTom/XYZ для живых линий)"
+                    else -> "Живые пробки не подключены — добавьте ключ TomTom / XYZ в настройках (⚙)"
                 }
             )
         }
@@ -488,7 +579,7 @@ class MapViewModel @Inject constructor(
                     val cameraAlert = if (_uiState.value.previewRoute != null) {
                         SpeedCameraAlertDetector.findNearestAlert(
                             currentPoint = fix.point,
-                            waypoints = _uiState.value.waypoints
+                            waypoints = _uiState.value.waypoints + _uiState.value.routeSpeedCameras
                         )
                     } else {
                         null
@@ -750,12 +841,17 @@ class MapViewModel @Inject constructor(
 
     fun clearSelectedPlace() {
         enrichPlaceJob?.cancel()
+        camerasLoadJob?.cancel()
         viewModelScope.launch { routeCache.clearActiveRoute() }
         _uiState.update {
             it.copy(
                 selectedPlace = null,
                 isEnrichingSelectedPlace = false,
                 previewRoute = null,
+                routeAlternatives = emptyList(),
+                selectedRouteIndex = 0,
+                routeViaPoints = emptyList(),
+                routeSpeedCameras = emptyList(),
                 isNavigatingRoute = false,
                 speedCameraAlert = null
             )
@@ -831,7 +927,8 @@ class MapViewModel @Inject constructor(
                     )
                     lastFetchedPoiCenter = center
                     val refreshed = placeIndex.getPlacesInBounds(bounds, limit = 300).map { it.toMapPlace() }
-                    _uiState.update { it.copy(mapPois = refreshed) }
+                    val (_, totalEdges) = roadGraphStore.getStats()
+                    _uiState.update { it.copy(mapPois = refreshed, offlineRoadEdgesCount = totalEdges) }
                 } else if (forceRefresh) {
                     _uiState.update {
                         it.copy(lastGpxMessage = "Новые места не найдены (офлайн или сервер недоступен)")
@@ -991,7 +1088,8 @@ class MapViewModel @Inject constructor(
 
     fun buildOfflineRouteTo(
         place: MapPlace,
-        profile: RoutingProfile = _uiState.value.selectedRoutingProfile
+        profile: RoutingProfile = _uiState.value.selectedRoutingProfile,
+        viaPoints: List<MapPlace> = _uiState.value.routeViaPoints
     ) {
         val origin = _uiState.value.currentLocation?.point
         if (origin == null) {
@@ -999,9 +1097,21 @@ class MapViewModel @Inject constructor(
             return
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(selectedRoutingProfile = profile, selectedPlace = place) }
-            offlineRouter.calculateRoute(origin, place.point, profile)
-                .onSuccess { route ->
+            _uiState.update {
+                it.copy(
+                    selectedRoutingProfile = profile,
+                    selectedPlace = place,
+                    routeViaPoints = viaPoints
+                )
+            }
+            offlineRouter.calculateRouteAlternatives(
+                origin = origin,
+                destination = place.point,
+                viaPoints = viaPoints.map { it.point },
+                profile = profile
+            )
+                .onSuccess { alternatives ->
+                    val route = alternatives.first()
                     routeCache.saveRoute(
                         destinationName = place.name,
                         origin = origin,
@@ -1009,14 +1119,21 @@ class MapViewModel @Inject constructor(
                         route = route,
                         markActive = true
                     )
-                    val modeLabel = if (route.isFallbackStraightLine) "офлайн по прямой" else "сохранён офлайн"
+                    val modeLabel = when {
+                        route.isFallbackStraightLine -> "офлайн по прямой"
+                        alternatives.size > 1 -> "вариантов: ${alternatives.size}"
+                        else -> "по дорогам (кэш офлайн)"
+                    }
                     _uiState.update {
                         it.copy(
                             selectedPlace = place,
                             previewRoute = route,
-                            lastGpxMessage = "Маршрут $modeLabel (${route.totalDistanceMeters.roundToInt()} м)"
+                            routeAlternatives = alternatives,
+                            selectedRouteIndex = 0,
+                            lastGpxMessage = "Маршрут: $modeLabel (${route.totalDistanceMeters.roundToInt()} м)"
                         )
                     }
+                    refreshRouteCameras(route)
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(lastGpxMessage = "Ошибка маршрута: ${err.message}") }
@@ -1024,10 +1141,53 @@ class MapViewModel @Inject constructor(
         }
     }
 
+    fun selectAlternativeRoute(index: Int) {
+        val alts = _uiState.value.routeAlternatives
+        if (index !in alts.indices) return
+        val chosen = alts[index]
+        _uiState.update {
+            it.copy(
+                previewRoute = chosen,
+                selectedRouteIndex = index
+            )
+        }
+        refreshRouteCameras(chosen)
+    }
+
+    fun addViaPointToRoute(viaPlace: MapPlace) {
+        val currentDest = _uiState.value.selectedPlace ?: return
+        val currentVia = _uiState.value.routeViaPoints
+        if (currentVia.any { it.id == viaPlace.id }) {
+            _uiState.update { it.copy(lastGpxMessage = "«${viaPlace.name}» уже в маршруте") }
+            return
+        }
+        val updatedVia = currentVia + viaPlace
+        buildOfflineRouteTo(currentDest, _uiState.value.selectedRoutingProfile, updatedVia)
+        _uiState.update { it.copy(lastGpxMessage = "Добавлен заезд: ${viaPlace.name}") }
+    }
+
+    fun removeViaPoint(index: Int) {
+        val currentVia = _uiState.value.routeViaPoints
+        if (index !in currentVia.indices) return
+        val updatedVia = currentVia.filterIndexed { i, _ -> i != index }
+        val currentDest = _uiState.value.selectedPlace ?: return
+        buildOfflineRouteTo(currentDest, _uiState.value.selectedRoutingProfile, updatedVia)
+    }
+
+    private fun refreshRouteCameras(route: OfflineRoute) {
+        camerasLoadJob?.cancel()
+        camerasLoadJob = viewModelScope.launch {
+            val cams = speedCameraLoader.loadCamerasAlongRoute(route)
+            if (_uiState.value.previewRoute != null) {
+                _uiState.update { it.copy(routeSpeedCameras = cams) }
+            }
+        }
+    }
+
     fun changeRoutingProfile(profile: RoutingProfile) {
         _uiState.update { it.copy(selectedRoutingProfile = profile) }
         val place = _uiState.value.selectedPlace ?: return
-        buildOfflineRouteTo(place, profile)
+        buildOfflineRouteTo(place, profile, _uiState.value.routeViaPoints)
     }
 
     fun startRouteNavigation() {
@@ -1045,11 +1205,16 @@ class MapViewModel @Inject constructor(
     }
 
     fun stopRouteNavigation() {
+        camerasLoadJob?.cancel()
         viewModelScope.launch { routeCache.clearActiveRoute() }
         _uiState.update {
             it.copy(
                 isNavigatingRoute = false,
                 previewRoute = null,
+                routeAlternatives = emptyList(),
+                selectedRouteIndex = 0,
+                routeViaPoints = emptyList(),
+                routeSpeedCameras = emptyList(),
                 speedCameraAlert = null
             )
         }
@@ -1109,6 +1274,7 @@ class MapViewModel @Inject constructor(
         poiLoadJob?.cancel()
         enrichPlaceJob?.cancel()
         searchJob?.cancel()
+        camerasLoadJob?.cancel()
         voiceNavigator.release()
         sensorManager.unregisterListener(this)
         super.onCleared()

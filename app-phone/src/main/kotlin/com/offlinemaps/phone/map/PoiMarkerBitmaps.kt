@@ -27,6 +27,7 @@ object PoiMarkerBitmaps {
     const val ICON_HOTEL = "poi_pin_hotel"
     const val ICON_OTHER = "poi_pin_other"
     const val ICON_SAVED = "poi_pin_saved"
+    const val ICON_CAMERA = "poi_pin_camera"
     const val ICON_SELECTED = "poi_pin_selected"
 
     fun iconIdForPlace(
@@ -61,7 +62,8 @@ object PoiMarkerBitmaps {
             ICON_BANK to "#3949AB",
             ICON_HOTEL to "#512DA8",
             ICON_OTHER to "#455A64",
-            ICON_SAVED to "#FFA000"
+            ICON_SAVED to "#FFA000",
+            ICON_CAMERA to "#D50000"
         )
         for ((id, colorHex) in specs) {
             if (style.getImage(id) == null) {
@@ -126,6 +128,7 @@ object PoiMarkerBitmaps {
             ICON_BANK -> drawCenteredLetter(canvas, cx, cy, radius, "₽", fgFill)
             ICON_HOTEL -> drawCenteredLetter(canvas, cx, cy, radius, "H", fgFill)
             ICON_SAVED -> drawStar(canvas, cx, cy, r * 1.08f, fgFill)
+            ICON_CAMERA -> drawCamera(canvas, cx, cy, r, bgColor, fgFill)
             else -> canvas.drawCircle(cx, cy, r * 0.48f, fgFill)
         }
         return bitmap
@@ -316,5 +319,29 @@ object PoiMarkerBitmaps {
         }
         path.close()
         canvas.drawPath(path, fill)
+    }
+
+    private fun drawCamera(canvas: Canvas, cx: Float, cy: Float, r: Float, bgColor: Int, fill: Paint) {
+        // Camera body
+        canvas.drawRoundRect(
+            RectF(cx - r * 0.80f, cy - r * 0.46f, cx + r * 0.80f, cy + r * 0.62f),
+            r * 0.18f,
+            r * 0.18f,
+            fill
+        )
+        // Top viewfinder hump
+        canvas.drawRoundRect(
+            RectF(cx - r * 0.36f, cy - r * 0.72f, cx + r * 0.36f, cy - r * 0.36f),
+            r * 0.12f,
+            r * 0.12f,
+            fill
+        )
+        // Lens cutout
+        val lensCutout = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = bgColor
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy + r * 0.08f, r * 0.28f, lensCutout)
+        canvas.drawCircle(cx, cy + r * 0.08f, r * 0.13f, fill)
     }
 }

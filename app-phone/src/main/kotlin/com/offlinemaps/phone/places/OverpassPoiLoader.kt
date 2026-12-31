@@ -2,6 +2,7 @@ package com.offlinemaps.phone.places
 
 import com.offlinemaps.core.model.BoundingBox
 import com.offlinemaps.core.model.GeoPoint
+import com.offlinemaps.data.repository.LocalRoadGraphStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -22,7 +23,10 @@ import kotlin.math.min
  * Fallback: lightweight Overpass node queries on public mirrors.
  */
 @Singleton
-class OverpassPoiLoader @Inject constructor() {
+class OverpassPoiLoader @Inject constructor(
+    private val roadGraphStore: LocalRoadGraphStore,
+    private val speedCameraLoader: RouteSpeedCameraLoader
+) {
 
     suspend fun fetchPoisInBounds(
         bounds: BoundingBox,
@@ -36,7 +40,36 @@ class OverpassPoiLoader @Inject constructor() {
         fetchFromOverpassFallback(bounds, limit)
     }
 
-    private fun fetchFromOsmMapApi(bounds: BoundingBox, limit: Int): List<MapPlace> {
+    /**
+     * Explicitly downloads roads from OSM 0.6 around [bounds] into the persistent offline
+     * A* routing graph. Returns the number of newly added road segments.
+     */
+    suspend fun downloadRoadGraphArea(bounds: BoundingBox): Int = withContext(Dispatchers.IO) {
+        val compact = clampBounds(bounds, MAX_OSM_LAT_SPAN, MAX_OSM_LON_SPAN)
+        val url = "https://api.openstreetmap.org/api/0.6/map.json?" +
+            "bbox=${compact.minLon},${compact.minLat},${compact.maxLon},${compact.maxLat}"
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_500
+                readTimeout = 10_000
+                setRequestProperty("User-Agent", "OfflineMapsAndroid/1.0")
+                setRequestProperty("Accept", "application/json")
+            }
+            if (connection.responseCode !in 200..299) return@withContext 0
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val cameras = RouteSpeedCameraLoader.parseSpeedCamerasJson(body)
+            if (cameras.isNotEmpty()) speedCameraLoader.recordHarvestedCameras(cameras)
+            roadGraphStore.ingestOsmMapJson(body)
+        } catch (_: Throwable) {
+            0
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private suspend fun fetchFromOsmMapApi(bounds: BoundingBox, limit: Int): List<MapPlace> {
         val compact = clampBounds(bounds, MAX_OSM_LAT_SPAN, MAX_OSM_LON_SPAN)
         val url = "https://api.openstreetmap.org/api/0.6/map.json?" +
             "bbox=${compact.minLon},${compact.minLat},${compact.maxLon},${compact.maxLat}"
@@ -51,6 +84,10 @@ class OverpassPoiLoader @Inject constructor() {
             }
             if (connection.responseCode !in 200..299) return emptyList()
             val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            // Passively harvest road segments & speed cameras for 100% offline routing later!
+            runCatching { roadGraphStore.ingestOsmMapJson(body) }
+            val cameras = RouteSpeedCameraLoader.parseSpeedCamerasJson(body)
+            if (cameras.isNotEmpty()) speedCameraLoader.recordHarvestedCameras(cameras)
             parseOsmMapJson(body, limit)
         } catch (_: Throwable) {
             emptyList()

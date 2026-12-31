@@ -14,6 +14,7 @@ import com.offlinemaps.data.db.TrackPointEntity
 import com.offlinemaps.data.db.WaypointDao
 import com.offlinemaps.data.db.WaypointEntity
 import com.offlinemaps.data.repository.LocalOfflineRouter
+import com.offlinemaps.data.repository.LocalRoadGraphStore
 import com.offlinemaps.data.repository.OsrmInstructionFormatter
 import com.offlinemaps.data.repository.TrackRecorderImpl
 import kotlinx.coroutines.flow.Flow
@@ -179,6 +180,67 @@ class OfflineZeroNetworkTest {
         assertEquals(1_450.0, result.totalDistanceMeters, 0.1)
     }
 
+    @Test
+    fun localOfflineRouterParsesMultipleOsrmAlternatives() {
+        val sampleJson = """
+            {
+              "code": "Ok",
+              "routes": [
+                {
+                  "distance": 1200.0,
+                  "duration": 160.0,
+                  "geometry": { "coordinates": [[44.000, 56.320], [44.010, 56.325]] },
+                  "legs": [{ "steps": [] }]
+                },
+                {
+                  "distance": 1500.0,
+                  "duration": 210.0,
+                  "geometry": { "coordinates": [[44.000, 56.320], [44.008, 56.318], [44.010, 56.325]] },
+                  "legs": [{ "steps": [] }]
+                }
+              ]
+            }
+        """.trimIndent()
+        val alts = LocalOfflineRouter.parseOsrmAlternatives(sampleJson, RoutingProfile.CAR)
+        assertEquals(2, alts.size)
+        assertEquals(1200.0, alts[0].totalDistanceMeters, 0.1)
+        assertEquals(1500.0, alts[1].totalDistanceMeters, 0.1)
+    }
+
+    @Test
+    fun localRoadGraphStoreExtractsOsmRoadsAndRoutesCompletelyOffline() = runTest {
+        val sampleOsmMap = """
+            {
+              "elements": [
+                { "type": "node", "id": 1, "lat": 56.3200, "lon": 44.0000 },
+                { "type": "node", "id": 2, "lat": 56.3200, "lon": 44.0030 },
+                { "type": "node", "id": 3, "lat": 56.3220, "lon": 44.0030 },
+                {
+                  "type": "way",
+                  "id": 100,
+                  "nodes": [1, 2, 3],
+                  "tags": { "highway": "primary", "name": "Большая Покровская", "maxspeed": "40" }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val graph = LocalRoadGraphStore.extractRoadsFromOsmMapJson(sampleOsmMap)
+        assertEquals(3, graph.nodes.size)
+        assertEquals(2, graph.edges.size)
+
+        val router = LocalOfflineRouter(FakeEmptyRegionDao(), offlineOnly = true, inlineGraph = graph)
+        val routes = router.calculateRouteAlternatives(
+            origin = GeoPoint(56.3200, 44.0000),
+            destination = GeoPoint(56.3220, 44.0030),
+            profile = RoutingProfile.CAR
+        ).getOrThrow()
+
+        assertEquals(1, routes.size)
+        assertFalse("Expected real offline road route via A*, got fallback straight line", routes[0].isFallbackStraightLine)
+        assertEquals(3, routes[0].geometry.size)
+    }
+
     private class FakeRouteCacheRepository : RouteCacheRepository {
         private val items = MutableStateFlow<List<SavedRoute>>(emptyList())
         override fun observeActiveRoute(): Flow<SavedRoute?> = items.map { l -> l.firstOrNull { it.isActive } }
@@ -272,6 +334,10 @@ class OfflineZeroNetworkTest {
 
         override suspend fun deleteWaypoint(waypointId: Long) {
             items.value = items.value.filterNot { it.id == waypointId }
+        }
+
+        override suspend fun renameWaypoint(waypointId: Long, name: String) {
+            items.value = items.value.map { if (it.id == waypointId) it.copy(name = name) else it }
         }
     }
 

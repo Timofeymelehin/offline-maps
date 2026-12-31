@@ -111,10 +111,13 @@ interface TrackRecorder {
     suspend fun exportTrackToGpx(trackId: Long): Result<String>
     suspend fun importTrackFromGpx(gpxXml: String): Result<Track>
     suspend fun ingestLocationFix(fix: LocationFix)
+    suspend fun deleteWaypoint(waypointId: Long) = Unit
+    suspend fun renameWaypoint(waypointId: Long, newName: String) = Unit
+    suspend fun deleteTrack(trackId: Long) = Unit
 }
 
 /**
- * Offline routing engine contract (GraphHopper / Valhalla / BRouter adapters).
+ * Offline routing engine contract (GraphHopper / Valhalla / BRouter / local A* OSM graph adapters).
  */
 interface OfflineRouter {
     suspend fun calculateRoute(
@@ -122,6 +125,13 @@ interface OfflineRouter {
         destination: GeoPoint,
         profile: RoutingProfile = RoutingProfile.FOOT
     ): Result<OfflineRoute>
+
+    suspend fun calculateRouteAlternatives(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        viaPoints: List<GeoPoint> = emptyList(),
+        profile: RoutingProfile = RoutingProfile.FOOT
+    ): Result<List<OfflineRoute>> = calculateRoute(origin, destination, profile).map { listOf(it) }
 
     suspend fun isRoutingGraphAvailable(regionId: String): Boolean
 }

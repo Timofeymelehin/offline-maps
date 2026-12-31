@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -29,6 +30,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.offlinemaps.phone.ui.map.OfflineMapScreen
 import com.offlinemaps.phone.ui.regions.OfflineRegionsScreen
+import com.offlinemaps.phone.ui.saved.SavedPlacesScreen
 import com.offlinemaps.phone.ui.update.UpdateScreen
 import com.offlinemaps.phone.ui.theme.OfflineMapsTheme
 import dagger.hilt.android.AndroidEntryPoint
@@ -72,18 +74,33 @@ class MainActivity : ComponentActivity() {
                                 selected = route == ROUTE_MAP,
                                 onClick = {
                                     navController.navigate(ROUTE_MAP) {
-                                        popUpTo(ROUTE_MAP) { inclusive = true }
+                                        popUpTo(ROUTE_MAP) { saveState = true }
                                         launchSingleTop = true
+                                        restoreState = true
                                     }
                                 },
                                 icon = { Icon(Icons.Default.Map, contentDescription = "Карта") },
                                 label = { Text("Карта") }
                             )
                             NavigationBarItem(
+                                selected = route == ROUTE_SAVED,
+                                onClick = {
+                                    navController.navigate(ROUTE_SAVED) {
+                                        popUpTo(ROUTE_MAP) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                icon = { Icon(Icons.Default.Bookmark, contentDescription = "Места") },
+                                label = { Text("Места") }
+                            )
+                            NavigationBarItem(
                                 selected = route == ROUTE_REGIONS,
                                 onClick = {
                                     navController.navigate(ROUTE_REGIONS) {
+                                        popUpTo(ROUTE_MAP) { saveState = true }
                                         launchSingleTop = true
+                                        restoreState = true
                                     }
                                 },
                                 icon = { Icon(Icons.Default.Storage, contentDescription = "Регионы") },
@@ -93,7 +110,9 @@ class MainActivity : ComponentActivity() {
                                 selected = route == ROUTE_UPDATES,
                                 onClick = {
                                     navController.navigate(ROUTE_UPDATES) {
+                                        popUpTo(ROUTE_MAP) { saveState = true }
                                         launchSingleTop = true
+                                        restoreState = true
                                     }
                                 },
                                 icon = { Icon(Icons.Default.SystemUpdate, contentDescription = "Обновления") },
@@ -110,6 +129,16 @@ class MainActivity : ComponentActivity() {
                         composable(ROUTE_MAP) {
                             OfflineMapScreen(permissionGrantTick = permissionGrantTick)
                         }
+                        composable(ROUTE_SAVED) {
+                            SavedPlacesScreen(
+                                onOpenMap = {
+                                    navController.navigate(ROUTE_MAP) {
+                                        popUpTo(ROUTE_MAP) { inclusive = false }
+                                        launchSingleTop = true
+                                    }
+                                }
+                            )
+                        }
                         composable(ROUTE_REGIONS) { OfflineRegionsScreen() }
                         composable(ROUTE_UPDATES) { UpdateScreen() }
                     }
@@ -120,6 +149,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val ROUTE_MAP = "map"
+        private const val ROUTE_SAVED = "saved"
         private const val ROUTE_REGIONS = "regions"
         private const val ROUTE_UPDATES = "updates"
     }

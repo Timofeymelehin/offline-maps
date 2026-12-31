@@ -7,6 +7,8 @@ import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.OfflineRoute
 import com.offlinemaps.core.model.RouteStep
 import com.offlinemaps.core.model.RoutingProfile
+import com.offlinemaps.core.routing.OfflineRoadGraphData
+import com.offlinemaps.core.routing.OfflineRoadGraphRouter
 import com.offlinemaps.data.db.OfflineRegionDao
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -55,89 +57,112 @@ object OsrmInstructionFormatter {
 
 /**
  * Hybrid offline-first router:
- * 1) Uses local GraphHopper/BRouter graph when installed on disk (hook ready).
- * 2) When online, computes real road turn-by-turn routes via open-source keyless OSRM.
- * 3) When offline / in airplane mode, falls back cleanly to a great-circle direct leg
- *    flagged with `isFallbackStraightLine = true`.
+ * 1) Checks offline Room route cache (for direct origin -> destination).
+ * 2) When online, computes up to 3 alternative road routes (with optional via-points) via keyless OSRM.
+ * 3) When offline, computes real road turn-by-turn routes via local A* [OfflineRoadGraphRouter] over harvested OSM roads.
+ * 4) Falls back cleanly to a great-circle direct leg (`isFallbackStraightLine = true`) if no road graph covers the area.
  */
 @Singleton
 class LocalOfflineRouter private constructor(
     private val regionDao: OfflineRegionDao,
     private val routeCache: RouteCacheRepository?,
+    private val roadGraphStore: LocalRoadGraphStore?,
+    private val inlineGraphForTests: OfflineRoadGraphData?,
     private val allowOnlineOsrm: Boolean
 ) : OfflineRouter {
 
     @Inject
     constructor(
         regionDao: OfflineRegionDao,
-        routeCache: RouteCacheRepository
-    ) : this(regionDao, routeCache, allowOnlineOsrm = true)
+        routeCache: RouteCacheRepository,
+        roadGraphStore: LocalRoadGraphStore
+    ) : this(regionDao, routeCache, roadGraphStore, inlineGraphForTests = null, allowOnlineOsrm = true)
 
     internal constructor(
         regionDao: OfflineRegionDao,
         offlineOnly: Boolean,
-        routeCache: RouteCacheRepository? = null
-    ) : this(regionDao, routeCache, allowOnlineOsrm = !offlineOnly)
+        routeCache: RouteCacheRepository? = null,
+        inlineGraph: OfflineRoadGraphData? = null
+    ) : this(regionDao, routeCache, roadGraphStore = null, inlineGraphForTests = inlineGraph, allowOnlineOsrm = !offlineOnly)
 
     override suspend fun calculateRoute(
         origin: GeoPoint,
         destination: GeoPoint,
         profile: RoutingProfile
-    ): Result<OfflineRoute> = withContext(Dispatchers.IO) {
+    ): Result<OfflineRoute> = calculateRouteAlternatives(origin, destination, emptyList(), profile)
+        .map { it.first() }
+
+    override suspend fun calculateRouteAlternatives(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        viaPoints: List<GeoPoint>,
+        profile: RoutingProfile
+    ): Result<List<OfflineRoute>> = withContext(Dispatchers.IO) {
         runCatching {
-            val hasLocalGraph = regionDao.getInstalledRegions().any { region ->
-                region.hasRoutingGraph &&
-                    region.routingGraphPath != null &&
-                    File(region.routingGraphPath).exists() &&
-                    origin.latitude in region.minLat..region.maxLat &&
-                    origin.longitude in region.minLon..region.maxLon &&
-                    destination.latitude in region.minLat..region.maxLat &&
-                    destination.longitude in region.minLon..region.maxLon
+            // 1. Offline Room route cache (only for direct routes without extra via-points).
+            if (viaPoints.isEmpty()) {
+                val cached = routeCache?.findCachedRoute(origin, destination, profile)
+                if (cached != null) return@runCatching listOf(cached.route)
             }
 
-            // 1. Check offline Room route cache first so previously built routes work 100% offline.
-            val cached = routeCache?.findCachedRoute(origin, destination, profile)
-            if (cached != null) return@runCatching cached.route
-
-            // 2. If online and allowed, compute real road route via keyless OSRM and cache it!
-            val resolved = if (allowOnlineOsrm) {
-                queryOsrmOrNull(origin, destination, profile)?.also { onlineRoute ->
-                    routeCache?.saveRoute(
-                        destinationName = "Маршрут",
-                        origin = origin,
-                        destination = destination,
-                        route = onlineRoute,
-                        markActive = false
-                    )
+            // 2. Online keyless OSRM with alternatives & via-points.
+            if (allowOnlineOsrm) {
+                val onlineAlternatives = queryOsrmAlternatives(origin, destination, viaPoints, profile)
+                if (onlineAlternatives.isNotEmpty()) {
+                    if (viaPoints.isEmpty()) {
+                        routeCache?.saveRoute(
+                            destinationName = "Маршрут",
+                            origin = origin,
+                            destination = destination,
+                            route = onlineAlternatives.first(),
+                            markActive = false
+                        )
+                    }
+                    return@runCatching onlineAlternatives
                 }
-            } else {
-                null
             }
 
-            // 3. Offline fallback direct-bearing route.
-            resolved ?: buildFallbackRoute(origin, destination, profile)
+            // 3. Offline A* routing on locally harvested OSM road graph (100% offline!).
+            val graph = inlineGraphForTests ?: roadGraphStore?.getGraph()
+            if (graph != null && graph.edges.isNotEmpty()) {
+                OfflineRoadGraphRouter.route(graph, origin, destination, viaPoints, profile)
+                    ?.let { offlineRoadRoute ->
+                        return@runCatching listOf(offlineRoadRoute)
+                    }
+            }
+
+            // 4. Last-resort direct-bearing offline fallback (respecting via-points).
+            listOf(buildFallbackRoute(origin, destination, viaPoints, profile))
         }
     }
 
     override suspend fun isRoutingGraphAvailable(regionId: String): Boolean = withContext(Dispatchers.IO) {
-        val region = regionDao.getRegionById(regionId) ?: return@withContext false
-        val path = region.routingGraphPath ?: return@withContext false
-        region.hasRoutingGraph && File(path).exists()
+        val region = regionDao.getRegionById(regionId)
+        val hasFileGraph = region != null && region.hasRoutingGraph && region.routingGraphPath?.let { File(it).exists() } == true
+        val hasLocalOsmGraph = (inlineGraphForTests?.edges?.isNotEmpty() == true) ||
+            ((roadGraphStore?.getStats()?.second ?: 0) > 0)
+        hasFileGraph || hasLocalOsmGraph
     }
 
-    private fun queryOsrmOrNull(
+    private fun queryOsrmAlternatives(
         origin: GeoPoint,
         destination: GeoPoint,
+        viaPoints: List<GeoPoint>,
         profile: RoutingProfile
-    ): OfflineRoute? {
+    ): List<OfflineRoute> {
         val mode = when (profile) {
             RoutingProfile.CAR -> "driving"
             RoutingProfile.BIKE -> "cycling"
             RoutingProfile.FOOT -> "foot"
         }
-        val url = "https://router.project-osrm.org/route/v1/$mode/" +
-            "${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}" +
-            "?overview=full&geometries=geojson&steps=true"
+        val coordsParam = buildList {
+            add(origin)
+            addAll(viaPoints)
+            add(destination)
+        }.joinToString(";") { "${it.longitude},${it.latitude}" }
+
+        val url = "https://router.project-osrm.org/route/v1/$mode/$coordsParam" +
+            "?overview=full&geometries=geojson&steps=true&alternatives=true"
 
         var connection: HttpURLConnection? = null
         return try {
@@ -147,11 +172,11 @@ class LocalOfflineRouter private constructor(
                 readTimeout = 8_000
                 setRequestProperty("User-Agent", "OfflineMaps-Android/1.0")
             }
-            if (connection.responseCode !in 200..299) return null
+            if (connection.responseCode !in 200..299) return emptyList()
             val body = connection.inputStream.bufferedReader().use { it.readText() }
-            parseOsrmResponse(body, profile)
+            parseOsrmAlternatives(body, profile)
         } catch (_: Throwable) {
-            null
+            emptyList()
         } finally {
             connection?.disconnect()
         }
@@ -160,9 +185,18 @@ class LocalOfflineRouter private constructor(
     private fun buildFallbackRoute(
         origin: GeoPoint,
         destination: GeoPoint,
+        viaPoints: List<GeoPoint>,
         profile: RoutingProfile
     ): OfflineRoute {
-        val dist = GeoMath.distanceMeters(origin, destination)
+        val geom = buildList {
+            add(origin)
+            addAll(viaPoints)
+            add(destination)
+        }
+        var totalDist = 0.0
+        for (i in 1 until geom.size) {
+            totalDist += GeoMath.distanceMeters(geom[i - 1], geom[i])
+        }
         val bearing = GeoMath.bearingDegrees(origin, destination)
         val speedMps = when (profile) {
             RoutingProfile.FOOT -> 1.25
@@ -170,14 +204,14 @@ class LocalOfflineRouter private constructor(
             RoutingProfile.CAR -> 13.9
         }
         return OfflineRoute(
-            geometry = listOf(origin, destination),
-            totalDistanceMeters = dist,
-            estimatedDurationSeconds = (dist / speedMps).toLong().coerceAtLeast(1L),
+            geometry = geom,
+            totalDistanceMeters = totalDist,
+            estimatedDurationSeconds = (totalDist / speedMps).toLong().coerceAtLeast(1L),
             profile = profile,
             steps = listOf(
                 RouteStep(
                     instruction = "Прямой курс ${bearing.roundToInt()}° (офлайн без графа дорог)",
-                    distanceMeters = dist,
+                    distanceMeters = totalDist,
                     location = destination
                 )
             ),
@@ -226,38 +260,43 @@ class LocalOfflineRouter private constructor(
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
 
-        fun parseOsrmResponse(rawJson: String, profile: RoutingProfile): OfflineRoute? {
-            val dto = runCatching { json.decodeFromString<OsrmResponseDto>(rawJson) }.getOrNull()
-                ?: return null
-            if (dto.code != "Ok") return null
-            val first = dto.routes.firstOrNull() ?: return null
-            val coords = first.geometry?.coordinates.orEmpty().mapNotNull { pair ->
-                if (pair.size >= 2) GeoPoint(pair[1], pair[0]) else null
-            }
-            if (coords.size < 2) return null
+        fun parseOsrmResponse(rawJson: String, profile: RoutingProfile): OfflineRoute? =
+            parseOsrmAlternatives(rawJson, profile).firstOrNull()
 
-            val steps = first.legs.flatMap { leg -> leg.steps }.mapNotNull { step ->
-                val loc = step.maneuver?.location
-                val point = if (loc != null && loc.size >= 2) GeoPoint(loc[1], loc[0]) else return@mapNotNull null
-                RouteStep(
-                    instruction = OsrmInstructionFormatter.formatRu(
-                        type = step.maneuver.type,
-                        modifier = step.maneuver.modifier,
-                        streetName = step.name
-                    ),
-                    distanceMeters = step.distance,
-                    location = point
+        fun parseOsrmAlternatives(rawJson: String, profile: RoutingProfile): List<OfflineRoute> {
+            val dto = runCatching { json.decodeFromString<OsrmResponseDto>(rawJson) }.getOrNull()
+                ?: return emptyList()
+            if (dto.code != "Ok") return emptyList()
+
+            return dto.routes.take(3).mapNotNull { routeDto ->
+                val coords = routeDto.geometry?.coordinates.orEmpty().mapNotNull { pair ->
+                    if (pair.size >= 2) GeoPoint(pair[1], pair[0]) else null
+                }
+                if (coords.size < 2) return@mapNotNull null
+
+                val steps = routeDto.legs.flatMap { leg -> leg.steps }.mapNotNull { step ->
+                    val loc = step.maneuver?.location
+                    val point = if (loc != null && loc.size >= 2) GeoPoint(loc[1], loc[0]) else return@mapNotNull null
+                    RouteStep(
+                        instruction = OsrmInstructionFormatter.formatRu(
+                            type = step.maneuver.type,
+                            modifier = step.maneuver.modifier,
+                            streetName = step.name
+                        ),
+                        distanceMeters = step.distance,
+                        location = point
+                    )
+                }
+
+                OfflineRoute(
+                    geometry = coords,
+                    totalDistanceMeters = routeDto.distance,
+                    estimatedDurationSeconds = routeDto.duration.toLong().coerceAtLeast(1L),
+                    profile = profile,
+                    steps = steps,
+                    isFallbackStraightLine = false
                 )
             }
-
-            return OfflineRoute(
-                geometry = coords,
-                totalDistanceMeters = first.distance,
-                estimatedDurationSeconds = first.duration.toLong().coerceAtLeast(1L),
-                profile = profile,
-                steps = steps,
-                isFallbackStraightLine = false
-            )
         }
     }
 }

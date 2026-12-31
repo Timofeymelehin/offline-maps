@@ -56,6 +56,9 @@ interface WaypointDao {
 
     @Query("DELETE FROM waypoints WHERE id = :waypointId")
     suspend fun deleteWaypoint(waypointId: Long)
+
+    @Query("UPDATE waypoints SET name = :name WHERE id = :waypointId")
+    suspend fun renameWaypoint(waypointId: Long, name: String)
 }
 
 @Dao

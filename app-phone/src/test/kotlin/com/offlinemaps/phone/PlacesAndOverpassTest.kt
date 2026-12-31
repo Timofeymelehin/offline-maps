@@ -11,6 +11,7 @@ import com.offlinemaps.phone.places.PlaceDetailsCodec
 import com.offlinemaps.phone.places.PlaceExtractor
 import com.offlinemaps.phone.places.PlaceFilterGroup
 import com.offlinemaps.phone.places.PlacePhotoResolver
+import com.offlinemaps.phone.places.RouteSpeedCameraLoader
 import com.offlinemaps.phone.places.TapPlaceResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -549,5 +550,34 @@ class PlacesAndOverpassTest {
         val details = PlaceDetailsCodec.decodeFromSubtitle(places[0].subtitle)
         assertEquals("https://vk.com/berlogannov", details.website)
         assertTrue(details.photoUrl?.contains("Berloga_NN.jpg") == true)
+    }
+
+    @Test
+    fun routeSpeedCameraParserExtractsCamerasAndSpeedLimits() {
+        val json = """
+            {
+              "elements": [
+                {
+                  "type": "node",
+                  "id": 777,
+                  "lat": 56.3250,
+                  "lon": 44.0050,
+                  "tags": { "highway": "speed_camera", "maxspeed": "60" }
+                },
+                {
+                  "type": "node",
+                  "id": 778,
+                  "lat": 56.3260,
+                  "lon": 44.0060,
+                  "tags": { "highway": "traffic_signals" }
+                }
+              ]
+            }
+        """.trimIndent()
+        val cameras = RouteSpeedCameraLoader.parseSpeedCamerasJson(json)
+        assertEquals(1, cameras.size)
+        assertEquals("speed_camera", cameras[0].category)
+        assertEquals("Камера (60 км/ч)", cameras[0].name)
+        assertEquals(-777L, cameras[0].id)
     }
 }
