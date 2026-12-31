@@ -10,6 +10,7 @@ import com.offlinemaps.phone.places.PlaceDetails
 import com.offlinemaps.phone.places.PlaceDetailsCodec
 import com.offlinemaps.phone.places.PlaceExtractor
 import com.offlinemaps.phone.places.PlaceFilterGroup
+import com.offlinemaps.phone.places.PlacePhotoResolver
 import com.offlinemaps.phone.places.TapPlaceResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -450,5 +451,103 @@ class PlacesAndOverpassTest {
         )
         assertEquals(1, matched.size)
         assertEquals("Бенье", matched[0].name)
+    }
+
+    @Test
+    fun placeDetailsCodecNormalizesWebsiteVkAndPhotoUrls() {
+        assertEquals("https://example.ru", PlaceDetailsCodec.normalizeWebsiteUrl("example.ru"))
+        assertEquals("https://vk.com/berlogannov", PlaceDetailsCodec.normalizeWebsiteUrl(null, "berlogannov"))
+        assertEquals("example.ru/menu", PlaceDetailsCodec.formatWebsiteDisplay("https://www.example.ru/menu/"))
+
+        assertEquals(
+            "https://img.example.ru/cafe.jpg",
+            PlaceDetailsCodec.resolveOsmImageUrl("https://img.example.ru/cafe.jpg", null)
+        )
+        val commons = PlaceDetailsCodec.resolveOsmImageUrl(null, "File:Kremlin NN.jpg")
+        assertNotNull(commons)
+        assertTrue(commons!!.startsWith("https://commons.wikimedia.org/wiki/Special:FilePath/"))
+        assertTrue(commons.contains("Kremlin_NN.jpg"))
+
+        val encoded = PlaceDetailsCodec.encodeToSubtitle(
+            PlaceDetails(
+                address = "Кремль, 1",
+                website = "https://kremlin.example.ru",
+                photoUrl = "https://img.example.ru/kremlin.jpg"
+            )
+        )
+        val decoded = PlaceDetailsCodec.decodeFromSubtitle(encoded)
+        assertEquals("Кремль, 1", decoded.address)
+        assertEquals("https://kremlin.example.ru", decoded.website)
+        assertEquals("https://img.example.ru/kremlin.jpg", decoded.photoUrl)
+    }
+
+    @Test
+    fun photoResolverExtractsOgImageAndWikipediaThumbnail() {
+        val htmlRelative = """
+            <html><head>
+              <meta content="/assets/banner.jpg" property="og:image" />
+            </head></html>
+        """.trimIndent()
+        assertEquals(
+            "https://cafe.example.ru/assets/banner.jpg",
+            PlacePhotoResolver.extractOgImageUrl(htmlRelative, "https://cafe.example.ru/about")
+        )
+
+        val htmlTwitter = """
+            <html><head>
+              <meta name="twitter:image" content="https://cdn.example.ru/pic.png">
+            </head></html>
+        """.trimIndent()
+        assertEquals(
+            "https://cdn.example.ru/pic.png",
+            PlacePhotoResolver.extractOgImageUrl(htmlTwitter, "https://cafe.example.ru")
+        )
+
+        val wikiJson = """
+            {
+              "type": "standard",
+              "title": "Нижегородский кремль",
+              "thumbnail": { "source": "https://upload.wikimedia.org/kremlin_330px.jpg" }
+            }
+        """.trimIndent()
+        assertEquals(
+            "https://upload.wikimedia.org/kremlin_330px.jpg",
+            PlacePhotoResolver.extractWikipediaThumbnail(wikiJson)
+        )
+
+        val disambigJson = """
+            {
+              "type": "disambiguation",
+              "thumbnail": { "source": "https://upload.wikimedia.org/skip.jpg" }
+            }
+        """.trimIndent()
+        assertEquals(null, PlacePhotoResolver.extractWikipediaThumbnail(disambigJson))
+    }
+
+    @Test
+    fun osmMapParserExtractsVkWebsiteAndWikimediaPhoto() {
+        val json = """
+            {
+              "elements": [
+                {
+                  "type": "node",
+                  "id": 999,
+                  "lat": 56.3228,
+                  "lon": 44.0009,
+                  "tags": {
+                    "name": "Берлога",
+                    "amenity": "pub",
+                    "contact:vk": "berlogannov",
+                    "wikimedia_commons": "File:Berloga NN.jpg"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val places = OverpassPoiLoader.parseOsmMapJson(json)
+        assertEquals(1, places.size)
+        val details = PlaceDetailsCodec.decodeFromSubtitle(places[0].subtitle)
+        assertEquals("https://vk.com/berlogannov", details.website)
+        assertTrue(details.photoUrl?.contains("Berloga_NN.jpg") == true)
     }
 }

@@ -3,6 +3,7 @@ package com.offlinemaps.phone.ui.map
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -49,7 +50,10 @@ import com.offlinemaps.phone.places.MapPlace
 import com.offlinemaps.phone.places.NominatimPlaceSearcher
 import com.offlinemaps.phone.places.OverpassPoiLoader
 import com.offlinemaps.phone.places.PlaceCategoryMapper
+import com.offlinemaps.phone.places.PlaceDetails
+import com.offlinemaps.phone.places.PlaceDetailsCodec
 import com.offlinemaps.phone.places.PlaceFilterGroup
+import com.offlinemaps.phone.places.PlacePhotoResolver
 import com.offlinemaps.phone.traffic.TrafficConfig
 import com.offlinemaps.phone.traffic.TrafficPreferences
 import com.offlinemaps.phone.traffic.TrafficProviderMode
@@ -126,6 +130,7 @@ class MapViewModel @Inject constructor(
     private val placeIndex: OfflinePlaceIndexRepository,
     private val placeSearcher: NominatimPlaceSearcher,
     private val overpassPoiLoader: OverpassPoiLoader,
+    private val photoResolver: PlacePhotoResolver,
     private val voiceNavigator: VoiceNavigator,
     private val areaDownloader: MapLibreAreaDownloader,
     private val trafficPreferences: TrafficPreferences,
@@ -372,7 +377,12 @@ class MapViewModel @Inject constructor(
                 point = point,
                 category = "speed_camera"
             ).onSuccess {
-                _uiState.update { it.copy(lastGpxMessage = "Камера скорости добавлена") }
+                val msg = if (_uiState.value.previewRoute != null) {
+                    "Камера скорости добавлена"
+                } else {
+                    "Камера скорости добавлена (отображается при маршруте)"
+                }
+                _uiState.update { it.copy(lastGpxMessage = msg) }
             }
         }
     }
@@ -475,10 +485,14 @@ class MapViewModel @Inject constructor(
                 }
                 .collect { fix ->
                     val speedKmh = ((fix.speedMps ?: 0f) * 3.6f).roundToInt().coerceAtLeast(0)
-                    val cameraAlert = SpeedCameraAlertDetector.findNearestAlert(
-                        currentPoint = fix.point,
-                        waypoints = _uiState.value.waypoints
-                    )
+                    val cameraAlert = if (_uiState.value.previewRoute != null) {
+                        SpeedCameraAlertDetector.findNearestAlert(
+                            currentPoint = fix.point,
+                            waypoints = _uiState.value.waypoints
+                        )
+                    } else {
+                        null
+                    }
                     if (cameraAlert != null && _uiState.value.isNavigatingRoute) {
                         voiceNavigator.speak("Впереди камера скорости через ${cameraAlert.distanceMeters.roundToInt()} метров")
                     }
@@ -651,48 +665,83 @@ class MapViewModel @Inject constructor(
         _uiState.update { it.copy(selectedPoiFilter = group) }
     }
 
+    suspend fun loadPlacePhoto(url: String): Bitmap? = photoResolver.loadBitmap(url)
+
     fun selectPlace(place: MapPlace) {
         enrichPlaceJob?.cancel()
         _uiState.update { it.copy(selectedPlace = place, isEnrichingSelectedPlace = false) }
 
-        val needsEnrichment = !place.isSavedWaypoint && (
-            place.subtitle.isNullOrBlank() ||
+        val initialDetails = PlaceDetailsCodec.decodeFromSubtitle(place.subtitle)
+        val needsAddressEnrichment = !place.isSavedWaypoint && (
+            initialDetails.address.isNullOrBlank() ||
                 place.name == "Точка на карте" ||
                 place.name.startsWith("Дом ")
             )
-        if (!needsEnrichment) return
+        val needsPhotoEnrichment = !place.isSavedWaypoint && initialDetails.photoUrl.isNullOrBlank()
+        if (!needsAddressEnrichment && !needsPhotoEnrichment) return
 
         enrichPlaceJob = viewModelScope.launch {
-            _uiState.update { it.copy(isEnrichingSelectedPlace = true) }
+            if (needsAddressEnrichment) {
+                _uiState.update { it.copy(isEnrichingSelectedPlace = true) }
+            }
             try {
-                val enriched = placeSearcher.reverseLookup(place.point) ?: return@launch
-                val merged = if (place.name != "Точка на карте" && !place.name.startsWith("Дом ")) {
-                    place.copy(
-                        subtitle = enriched.subtitle ?: place.subtitle,
-                        categoryLabelRu = if (place.categoryLabelRu == "Место") enriched.categoryLabelRu else place.categoryLabelRu
-                    )
-                } else {
-                    enriched.copy(point = place.point)
+                var merged = place
+                if (needsAddressEnrichment) {
+                    val enriched = placeSearcher.reverseLookup(place.point)
+                    if (enriched != null) {
+                        val enrichedDetails = PlaceDetailsCodec.decodeFromSubtitle(enriched.subtitle)
+                        val mergedDetails = PlaceDetails(
+                            address = enrichedDetails.address ?: initialDetails.address,
+                            openingHours = initialDetails.openingHours ?: enrichedDetails.openingHours,
+                            phone = initialDetails.phone ?: enrichedDetails.phone,
+                            website = initialDetails.website ?: enrichedDetails.website,
+                            photoUrl = initialDetails.photoUrl ?: enrichedDetails.photoUrl,
+                            extra = initialDetails.extra ?: enrichedDetails.extra
+                        )
+                        val mergedSubtitle = PlaceDetailsCodec.encodeToSubtitle(mergedDetails)
+                        merged = if (place.name != "Точка на карте" && !place.name.startsWith("Дом ")) {
+                            place.copy(
+                                subtitle = mergedSubtitle ?: place.subtitle,
+                                categoryLabelRu = if (place.categoryLabelRu == "Место") enriched.categoryLabelRu else place.categoryLabelRu
+                            )
+                        } else {
+                            enriched.copy(point = place.point, subtitle = mergedSubtitle ?: enriched.subtitle)
+                        }
+                        if (_uiState.value.selectedPlace?.id == place.id) {
+                            _uiState.update { it.copy(selectedPlace = merged) }
+                        }
+                    }
+                }
+                _uiState.update { it.copy(isEnrichingSelectedPlace = false) }
+
+                val currentDetails = PlaceDetailsCodec.decodeFromSubtitle(merged.subtitle)
+                if (currentDetails.photoUrl.isNullOrBlank()) {
+                    val resolvedPhoto = photoResolver.resolvePhotoUrl(merged, currentDetails)
+                    if (!resolvedPhoto.isNullOrBlank()) {
+                        val updatedSubtitle = PlaceDetailsCodec.encodeToSubtitle(
+                            currentDetails.copy(photoUrl = resolvedPhoto)
+                        )
+                        merged = merged.copy(subtitle = updatedSubtitle)
+                        if (_uiState.value.selectedPlace?.id == place.id) {
+                            _uiState.update { it.copy(selectedPlace = merged) }
+                        }
+                    }
                 }
 
-                // Only apply if user hasn't closed or switched to another place.
-                if (_uiState.value.selectedPlace?.id == place.id) {
-                    _uiState.update { it.copy(selectedPlace = merged) }
-                }
-
-                // Cache enriched place permanently for future offline taps.
-                placeIndex.indexPlaces(
-                    listOf(
-                        CachedPlace(
-                            id = merged.id,
-                            name = merged.name,
-                            categoryKey = merged.categoryKey,
-                            categoryLabelRu = merged.categoryLabelRu,
-                            point = merged.point,
-                            subtitle = merged.subtitle
+                if (merged != place) {
+                    placeIndex.indexPlaces(
+                        listOf(
+                            CachedPlace(
+                                id = merged.id,
+                                name = merged.name,
+                                categoryKey = merged.categoryKey,
+                                categoryLabelRu = merged.categoryLabelRu,
+                                point = merged.point,
+                                subtitle = merged.subtitle
+                            )
                         )
                     )
-                )
+                }
             } finally {
                 _uiState.update { it.copy(isEnrichingSelectedPlace = false) }
             }
@@ -707,7 +756,8 @@ class MapViewModel @Inject constructor(
                 selectedPlace = null,
                 isEnrichingSelectedPlace = false,
                 previewRoute = null,
-                isNavigatingRoute = false
+                isNavigatingRoute = false,
+                speedCameraAlert = null
             )
         }
     }
@@ -996,7 +1046,13 @@ class MapViewModel @Inject constructor(
 
     fun stopRouteNavigation() {
         viewModelScope.launch { routeCache.clearActiveRoute() }
-        _uiState.update { it.copy(isNavigatingRoute = false, previewRoute = null) }
+        _uiState.update {
+            it.copy(
+                isNavigatingRoute = false,
+                previewRoute = null,
+                speedCameraAlert = null
+            )
+        }
     }
 
     private suspend fun pushFixToWatchIfConnected(fix: LocationFix) {

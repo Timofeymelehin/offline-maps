@@ -1,10 +1,12 @@
 package com.offlinemaps.phone.ui.map
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.RectF
 import android.net.Uri
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -17,12 +19,14 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -113,6 +117,7 @@ import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -125,7 +130,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -452,12 +459,17 @@ fun OfflineMapScreen(
                             runCatching { map.queryRenderedFeatures(hitBox) }.getOrDefault(emptyList())
                         }
                         val visiblePois = filterPoisForMap(latestState.mapPois, latestState.selectedPoiFilter)
+                        val clickableWaypoints = if (latestState.previewRoute != null) {
+                            latestState.waypoints
+                        } else {
+                            latestState.waypoints.filter { it.category != "speed_camera" }
+                        }
                         val tapped = TapPlaceResolver.resolveTap(
                             tapPoint = GeoPoint(latLng.latitude, latLng.longitude),
                             currentZoom = map.cameraPosition.zoom,
                             density = density,
                             cachedMapPois = visiblePois,
-                            waypoints = latestState.waypoints,
+                            waypoints = clickableWaypoints,
                             renderedFeatures = features
                         )
                         viewModel.selectPlace(tapped)
@@ -642,22 +654,24 @@ fun OfflineMapScreen(
                 }
             }
 
-            state.speedCameraAlert?.let { alert ->
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xFFD32F2F).copy(alpha = 0.95f)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+            if (state.previewRoute != null) {
+                state.speedCameraAlert?.let { alert ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFFD32F2F).copy(alpha = 0.95f)
                     ) {
-                        Icon(Icons.Default.Speed, contentDescription = null, tint = Color.White)
-                        Text(
-                            text = "Камера скорости через ${alert.distanceMeters.roundToInt()} м",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color.White
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Default.Speed, contentDescription = null, tint = Color.White)
+                            Text(
+                                text = "Камера скорости через ${alert.distanceMeters.roundToInt()} м",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White
+                            )
+                        }
                     }
                 }
             }
@@ -873,6 +887,7 @@ fun OfflineMapScreen(
                     route = state.previewRoute,
                     routingProfile = state.selectedRoutingProfile,
                     isNavigating = state.isNavigatingRoute,
+                    onLoadPhoto = viewModel::loadPlacePhoto,
                     onSave = viewModel::saveSelectedPlace,
                     onRoute = { viewModel.buildOfflineRouteTo(selectedPlace) },
                     onChangeProfile = viewModel::changeRoutingProfile,
@@ -1056,6 +1071,7 @@ private fun SelectedPlaceCard(
     route: OfflineRoute?,
     routingProfile: RoutingProfile,
     isNavigating: Boolean,
+    onLoadPhoto: suspend (String) -> Bitmap?,
     onSave: () -> Unit,
     onRoute: () -> Unit,
     onChangeProfile: (RoutingProfile) -> Unit,
@@ -1066,6 +1082,9 @@ private fun SelectedPlaceCard(
     val context = LocalContext.current
     var showSteps by remember(route) { mutableStateOf(false) }
     val details = remember(place.subtitle) { PlaceDetailsCodec.decodeFromSubtitle(place.subtitle) }
+    val photoBitmap by produceState<Bitmap?>(initialValue = null, key1 = details.photoUrl) {
+        value = details.photoUrl?.let { url -> onLoadPhoto(url) }
+    }
     val distMeters = currentLocation?.let { GeoMath.distanceMeters(it, place.point) }
     val distText = distMeters?.let(::formatDistance)
     val walkMins = distMeters?.let { ((it / 80.0).roundToInt()).coerceAtLeast(1) }
@@ -1082,6 +1101,8 @@ private fun SelectedPlaceCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 500.dp)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -1094,6 +1115,19 @@ private fun SelectedPlaceCard(
                     .clip(RoundedCornerShape(2.dp))
                     .background(MaterialTheme.colorScheme.outlineVariant)
             )
+
+            // Photo banner (shown only when a real image has loaded — offline cached in cacheDir/place_photos)
+            photoBitmap?.let { bmp ->
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = place.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(156.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                )
+            }
 
             // Header: colored category icon + title + distance/walk ETA + close button
             Row(
@@ -1295,13 +1329,11 @@ private fun SelectedPlaceCard(
                 }
 
                 if (showSteps) {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(110.dp),
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        items(route.steps) { step ->
+                        route.steps.forEach { step ->
                             Text(
                                 text = "• ${step.instruction} (${formatDistance(step.distanceMeters)})",
                                 style = MaterialTheme.typography.labelSmall
@@ -1344,12 +1376,12 @@ private fun SelectedPlaceCard(
                     )
                 }
                 details.website?.let { url ->
+                    val normalized = PlaceDetailsCodec.normalizeWebsiteUrl(url) ?: url
                     PlaceInfoRow(
                         icon = Icons.Default.Language,
-                        text = url,
+                        text = PlaceDetailsCodec.formatWebsiteDisplay(normalized),
                         tint = Color(0xFF1976D2),
                         onClick = {
-                            val normalized = if (url.startsWith("http")) url else "https://$url"
                             runCatching {
                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(normalized)))
                             }
@@ -2685,20 +2717,28 @@ private fun updateGeoJsonSources(style: Style, state: MapUiState, currentZoom: D
         }
         src.setGeoJson(FeatureCollection.fromFeatures(features))
     }
+    val hasRoute = state.previewRoute != null
     style.getSourceAs<GeoJsonSource>(SOURCE_SPEED_CAMERAS)?.let { src ->
-        val cameras = state.waypoints.filter { it.category == "speed_camera" }
-        val features = cameras.map { wpt ->
-            Feature.fromGeometry(Point.fromLngLat(wpt.point.longitude, wpt.point.latitude)).apply {
-                addStringProperty("id", "saved_${wpt.id}")
-                addStringProperty("name", wpt.name)
-                addStringProperty("category", wpt.category)
-                wpt.description?.let { addStringProperty("subtitle", it) }
-                addNumberProperty("waypointId", wpt.id)
-                addBooleanProperty("isSaved", true)
+        if (hasRoute) {
+            val cameras = state.waypoints.filter { it.category == "speed_camera" }
+            val features = cameras.map { wpt ->
+                Feature.fromGeometry(Point.fromLngLat(wpt.point.longitude, wpt.point.latitude)).apply {
+                    addStringProperty("id", "saved_${wpt.id}")
+                    addStringProperty("name", wpt.name)
+                    addStringProperty("category", wpt.category)
+                    wpt.description?.let { addStringProperty("subtitle", it) }
+                    addNumberProperty("waypointId", wpt.id)
+                    addBooleanProperty("isSaved", true)
+                }
             }
+            src.setGeoJson(FeatureCollection.fromFeatures(features))
+        } else {
+            src.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
         }
-        src.setGeoJson(FeatureCollection.fromFeatures(features))
     }
+    style.getLayer(LAYER_SPEED_CAMERAS)?.setProperties(
+        PropertyFactory.visibility(if (hasRoute) Property.VISIBLE else Property.NONE)
+    )
     style.getSourceAs<GeoJsonSource>(SOURCE_RULER)?.let { src ->
         val pts = state.rulerPoints
         val features = buildList {

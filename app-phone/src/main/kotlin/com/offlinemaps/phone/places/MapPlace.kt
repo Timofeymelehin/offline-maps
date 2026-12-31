@@ -6,6 +6,7 @@ import com.offlinemaps.core.model.Waypoint
 import org.maplibre.geojson.Feature
 import org.maplibre.geojson.MultiPoint
 import org.maplibre.geojson.Point
+import java.net.URLEncoder
 import java.util.Locale
 
 enum class PlaceFilterGroup(val labelRu: String) {
@@ -36,11 +37,12 @@ data class PlaceDetails(
     val openingHours: String? = null,
     val phone: String? = null,
     val website: String? = null,
+    val photoUrl: String? = null,
     val extra: String? = null
 )
 
 /**
- * Encodes and decodes rich POI metadata (address, hours, phone, website, extra) into the existing
+ * Encodes and decodes rich POI metadata (address, hours, phone, website, photo, extra) into the existing
  * Room `CachedPlaceEntity.subtitle` column without altering the v3 database schema.
  */
 object PlaceDetailsCodec {
@@ -48,6 +50,7 @@ object PlaceDetailsCodec {
     private const val PREFIX_HOURS = "Часы: "
     private const val PREFIX_PHONE = "Тел: "
     private const val PREFIX_WEBSITE = "Сайт: "
+    private const val PREFIX_PHOTO = "Фото: "
     private const val PREFIX_EXTRA = "Инфо: "
     private const val SEP = " • "
 
@@ -57,6 +60,7 @@ object PlaceDetailsCodec {
         details.openingHours?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add("$PREFIX_HOURS$it") }
         details.phone?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add("$PREFIX_PHONE$it") }
         details.website?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add("$PREFIX_WEBSITE$it") }
+        details.photoUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add("$PREFIX_PHOTO$it") }
         details.extra?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add("$PREFIX_EXTRA$it") }
         return parts.takeIf { it.isNotEmpty() }?.joinToString(SEP)
     }
@@ -67,6 +71,7 @@ object PlaceDetailsCodec {
         var hours: String? = null
         var phone: String? = null
         var website: String? = null
+        var photoUrl: String? = null
         val extras = mutableListOf<String>()
 
         for (rawPart in subtitle.split(SEP)) {
@@ -77,6 +82,7 @@ object PlaceDetailsCodec {
                 part.startsWith(PREFIX_HOURS) -> hours = part.removePrefix(PREFIX_HOURS).trim()
                 part.startsWith(PREFIX_PHONE) -> phone = part.removePrefix(PREFIX_PHONE).trim()
                 part.startsWith(PREFIX_WEBSITE) -> website = part.removePrefix(PREFIX_WEBSITE).trim()
+                part.startsWith(PREFIX_PHOTO) -> photoUrl = part.removePrefix(PREFIX_PHOTO).trim()
                 part.startsWith(PREFIX_EXTRA) -> extras.add(part.removePrefix(PREFIX_EXTRA).trim())
                 part.startsWith("http://", ignoreCase = true) || part.startsWith("https://", ignoreCase = true) -> {
                     if (website == null) website = part else extras.add(part)
@@ -97,8 +103,60 @@ object PlaceDetailsCodec {
             openingHours = hours,
             phone = phone,
             website = website,
+            photoUrl = photoUrl,
             extra = extras.takeIf { it.isNotEmpty() }?.joinToString(SEP)
         )
+    }
+
+    fun normalizeWebsiteUrl(raw: String?, vkTag: String? = null): String? {
+        val candidate = raw?.trim()?.takeIf { it.isNotEmpty() }
+            ?: vkTag?.trim()?.takeIf { it.isNotEmpty() }?.let { vk ->
+                when {
+                    vk.startsWith("http://", ignoreCase = true) || vk.startsWith("https://", ignoreCase = true) -> vk
+                    vk.contains("vk.com", ignoreCase = true) -> "https://$vk"
+                    else -> "https://vk.com/${vk.removePrefix("@").removePrefix("/")}"
+                }
+            }
+            ?: return null
+
+        val cleaned = candidate.replace(" ", "")
+        return when {
+            cleaned.startsWith("http://", ignoreCase = true) ||
+                cleaned.startsWith("https://", ignoreCase = true) -> cleaned
+            else -> "https://$cleaned"
+        }
+    }
+
+    fun formatWebsiteDisplay(url: String): String = url.trim()
+        .removePrefix("https://")
+        .removePrefix("http://")
+        .removePrefix("www.")
+        .trimEnd('/')
+
+    fun resolveOsmImageUrl(imageTag: String?, commonsTag: String?): String? {
+        val direct = imageTag?.trim()?.takeIf { it.isNotEmpty() }
+        if (direct != null) {
+            if (direct.startsWith("http://", ignoreCase = true) || direct.startsWith("https://", ignoreCase = true)) {
+                return direct
+            }
+            if (direct.startsWith("File:", ignoreCase = true)) {
+                return commonsFilePathUrl(direct.substringAfter(':').trim())
+            }
+        }
+        val commons = commonsTag?.trim()?.takeIf { it.isNotEmpty() }
+        if (commons != null) {
+            if (commons.startsWith("File:", ignoreCase = true)) {
+                return commonsFilePathUrl(commons.substringAfter(':').trim())
+            }
+        }
+        return null
+    }
+
+    private fun commonsFilePathUrl(fileName: String): String? {
+        val clean = fileName.trim().replace(' ', '_')
+        if (clean.isEmpty()) return null
+        val encoded = URLEncoder.encode(clean, "UTF-8").replace("+", "%20")
+        return "https://commons.wikimedia.org/wiki/Special:FilePath/$encoded?width=640"
     }
 
     private fun looksLikePhone(value: String): Boolean {

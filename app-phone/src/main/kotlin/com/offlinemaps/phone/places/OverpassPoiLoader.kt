@@ -287,7 +287,14 @@ class OverpassPoiLoader @Inject constructor() {
             val address = listOf(street, house).filter { it.isNotEmpty() }.joinToString(", ").takeIf { it.isNotEmpty() }
             val hours = tags["opening_hours"]?.trim()?.takeIf { it.isNotEmpty() }?.let(::localizeOpeningHours)
             val phone = (tags["phone"] ?: tags["contact:phone"])?.trim()?.takeIf { it.isNotEmpty() }
-            val website = (tags["website"] ?: tags["contact:website"])?.trim()?.takeIf { it.isNotEmpty() }
+            val website = PlaceDetailsCodec.normalizeWebsiteUrl(
+                raw = tags["website"] ?: tags["contact:website"] ?: tags["url"],
+                vkTag = tags["contact:vk"]
+            )
+            val photoUrl = PlaceDetailsCodec.resolveOsmImageUrl(
+                imageTag = tags["image"],
+                commonsTag = tags["wikimedia_commons"]
+            )
             val extras = mutableListOf<String>()
             tags["cuisine"]?.trim()?.takeIf { it.isNotEmpty() }?.let { extras.add("Кухня: ${it.replace('_', ' ')}") }
             if (tags["payment:credit_cards"] == "yes" || tags["payment:debit_cards"] == "yes") {
@@ -298,6 +305,7 @@ class OverpassPoiLoader @Inject constructor() {
                 openingHours = hours,
                 phone = phone,
                 website = website,
+                photoUrl = photoUrl,
                 extra = extras.takeIf { it.isNotEmpty() }?.joinToString(", ")
             )
         }

@@ -303,13 +303,21 @@ class NominatimPlaceSearcher @Inject constructor() {
                 val hours = extra["opening_hours"]?.trim()?.takeIf { it.isNotEmpty() }
                     ?.let(OverpassPoiLoader::localizeOpeningHours)
                 val phone = (extra["phone"] ?: extra["contact:phone"])?.trim()?.takeIf { it.isNotEmpty() }
-                val website = (extra["website"] ?: extra["contact:website"])?.trim()?.takeIf { it.isNotEmpty() }
+                val website = PlaceDetailsCodec.normalizeWebsiteUrl(
+                    raw = extra["website"] ?: extra["contact:website"] ?: extra["url"],
+                    vkTag = extra["contact:vk"]
+                )
+                val photoUrl = PlaceDetailsCodec.resolveOsmImageUrl(
+                    imageTag = extra["image"],
+                    commonsTag = extra["wikimedia_commons"]
+                )
                 val encoded = PlaceDetailsCodec.encodeToSubtitle(
                     PlaceDetails(
                         address = addrValue,
                         openingHours = hours,
                         phone = phone,
-                        website = website
+                        website = website,
+                        photoUrl = photoUrl
                     )
                 )
 
@@ -356,13 +364,21 @@ class NominatimPlaceSearcher @Inject constructor() {
             val hours = extra["opening_hours"]?.trim()?.takeIf { it.isNotEmpty() }
                 ?.let(OverpassPoiLoader::localizeOpeningHours)
             val phone = (extra["phone"] ?: extra["contact:phone"])?.trim()?.takeIf { it.isNotEmpty() }
-            val website = (extra["website"] ?: extra["contact:website"])?.trim()?.takeIf { it.isNotEmpty() }
+            val website = PlaceDetailsCodec.normalizeWebsiteUrl(
+                raw = extra["website"] ?: extra["contact:website"] ?: extra["url"],
+                vkTag = extra["contact:vk"]
+            )
+            val photoUrl = PlaceDetailsCodec.resolveOsmImageUrl(
+                imageTag = extra["image"],
+                commonsTag = extra["wikimedia_commons"]
+            )
             val encoded = PlaceDetailsCodec.encodeToSubtitle(
                 PlaceDetails(
                     address = fullAddr,
                     openingHours = hours,
                     phone = phone,
-                    website = website
+                    website = website,
+                    photoUrl = photoUrl
                 )
             )
             val rawClass = dto.category
