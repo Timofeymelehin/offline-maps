@@ -13,8 +13,12 @@ import com.offlinemaps.phone.places.PlaceFilterGroup
 import com.offlinemaps.phone.places.PlacePhotoResolver
 import com.offlinemaps.phone.places.RouteSpeedCameraLoader
 import com.offlinemaps.phone.places.TapPlaceResolver
+import com.offlinemaps.phone.traffic.TrafficConfig
+import com.offlinemaps.phone.traffic.TrafficProviderMode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.maplibre.geojson.Feature
@@ -697,7 +701,8 @@ class PlacesAndOverpassTest {
         )
         assertNotNull(match)
         assertEquals("Coffee Like", match!!.place.name)
-        assertEquals("Q55662627", match.wikidataId)
+        assertEquals(null, match.wikidataId)
+        assertEquals("Q55662627", match.brandWikidataId)
         val details = PlaceDetailsCodec.decodeFromSubtitle(match.place.subtitle)
         assertEquals("https://t.me/coffeelike_nn", details.website)
 
@@ -708,5 +713,41 @@ class PlacesAndOverpassTest {
         )
         assertNotNull(fallbackMatch)
         assertEquals("Соседнее кафе", fallbackMatch!!.place.name)
+    }
+
+    @Test
+    fun landmarkCategoryCheckPreventsWrongShopWikipediaPhotos() {
+        assertFalse(PlacePhotoResolver.isLandmarkCategory("supermarket"))
+        assertFalse(PlacePhotoResolver.isLandmarkCategory("shop"))
+        assertFalse(PlacePhotoResolver.isLandmarkCategory("convenience"))
+        assertFalse(PlacePhotoResolver.isLandmarkCategory("cafe"))
+        assertFalse(PlacePhotoResolver.isLandmarkCategory("pharmacy"))
+
+        assertTrue(PlacePhotoResolver.isLandmarkCategory("museum"))
+        assertTrue(PlacePhotoResolver.isLandmarkCategory("monument"))
+        assertTrue(PlacePhotoResolver.isLandmarkCategory("park"))
+        assertTrue(PlacePhotoResolver.isLandmarkCategory("church"))
+    }
+
+    @Test
+    fun trafficConfigResolvesTomTomDayNightFlowAndIncidentsUrls() {
+        val cfg = TrafficConfig(
+            isEnabled = true,
+            providerMode = TrafficProviderMode.TOMTOM_FREE_KEY,
+            tomTomApiKey = "my_key_123"
+        )
+        assertEquals(
+            "https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{z}/{x}/{y}.png?key=my_key_123&thickness=8&tileSize=256",
+            cfg.resolveTileUrlTemplate(isNightMap = false)
+        )
+        assertEquals(
+            "https://api.tomtom.com/traffic/map/4/tile/flow/relative0-dark/{z}/{x}/{y}.png?key=my_key_123&thickness=8&tileSize=256",
+            cfg.resolveTileUrlTemplate(isNightMap = true)
+        )
+        assertEquals(
+            "https://api.tomtom.com/traffic/map/4/tile/incidents/s3/{z}/{x}/{y}.png?key=my_key_123",
+            cfg.resolveIncidentTileUrlTemplate()
+        )
+        assertNull(TrafficConfig(providerMode = TrafficProviderMode.LOCAL_ONLY).resolveIncidentTileUrlTemplate())
     }
 }

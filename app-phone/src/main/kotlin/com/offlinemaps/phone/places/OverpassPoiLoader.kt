@@ -17,7 +17,8 @@ import kotlin.math.min
 
 data class OsmExactMatch(
     val place: MapPlace,
-    val wikidataId: String? = null
+    val wikidataId: String? = null,
+    val brandWikidataId: String? = null
 )
 
 /**
@@ -258,6 +259,7 @@ class OverpassPoiLoader @Inject constructor(
             data class Candidate(
                 val place: MapPlace,
                 val wikidataId: String?,
+                val brandWikidataId: String?,
                 val distance: Double,
                 val nameScore: Int
             )
@@ -297,14 +299,18 @@ class OverpassPoiLoader @Inject constructor(
                     else -> continue
                 }
                 val wikidataId = tags["wikidata"]?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: tags["brand:wikidata"]?.trim()?.takeIf { it.isNotEmpty() }
-                candidates.add(Candidate(place, wikidataId, dist, nameScore))
+                val brandWikidataId = tags["brand:wikidata"]?.trim()?.takeIf { it.isNotEmpty() }
+                candidates.add(Candidate(place, wikidataId, brandWikidataId, dist, nameScore))
             }
 
             val best = candidates
                 .sortedWith(compareBy<Candidate> { it.nameScore }.thenBy { it.distance })
                 .firstOrNull() ?: return null
-            return OsmExactMatch(place = best.place, wikidataId = best.wikidataId)
+            return OsmExactMatch(
+                place = best.place,
+                wikidataId = best.wikidataId,
+                brandWikidataId = best.brandWikidataId
+            )
         }
 
         /**

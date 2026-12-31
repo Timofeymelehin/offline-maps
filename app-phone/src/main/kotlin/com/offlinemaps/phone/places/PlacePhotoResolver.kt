@@ -43,10 +43,14 @@ class PlacePhotoResolver @Inject constructor(
         File(context.cacheDir, "place_photos").apply { mkdirs() }
     }
 
-    suspend fun resolvePhotoUrl(place: MapPlace, details: PlaceDetails): String? =
-        withContext(Dispatchers.IO) {
-            details.photoUrl?.takeIf { it.isNotBlank() }?.let { return@withContext it }
+    suspend fun resolvePhotoUrl(
+        place: MapPlace,
+        details: PlaceDetails,
+        allowWebsiteOgImage: Boolean = true
+    ): String? = withContext(Dispatchers.IO) {
+        details.photoUrl?.takeIf { it.isNotBlank() }?.let { return@withContext it }
 
+        if (allowWebsiteOgImage) {
             details.website?.let { rawSite ->
                 val normalized = PlaceDetailsCodec.normalizeWebsiteUrl(rawSite)
                 if (normalized != null) {
@@ -54,20 +58,26 @@ class PlacePhotoResolver @Inject constructor(
                     if (!og.isNullOrBlank()) return@withContext og
                 }
             }
-
-            val name = place.name.trim()
-            val shouldQueryWiki = name.length >= 3 &&
-                name != "Точка на карте" &&
-                !name.startsWith("Дом ") &&
-                place.categoryLabelRu != "Адрес" &&
-                place.categoryKey !in setOf("building", "street", "pin")
-
-            if (shouldQueryWiki) {
-                fetchWikipediaThumbnail(name)?.let { return@withContext it }
-            }
-
-            fetchCommonsGeosearchThumbnail(place.point.latitude, place.point.longitude)
         }
+
+        // Only query Wikipedia / Commons geosearch for genuine landmarks & geography
+        // (avoids absurd collisions like "Магнит" -> physics magnet or "Бристоль" -> UK city).
+        if (!isLandmarkCategory(place.categoryKey)) return@withContext null
+
+        val name = place.name.trim()
+        if (name.length >= 3 &&
+            name != "Точка на карте" &&
+            !name.startsWith("Дом ") &&
+            place.categoryLabelRu != "Адрес"
+        ) {
+            fetchWikipediaThumbnail(name)?.let { return@withContext it }
+        }
+
+        fetchCommonsGeosearchThumbnail(place.point.latitude, place.point.longitude)
+    }
+
+    suspend fun resolveWikidataWebsiteOnly(wikidataId: String): String? =
+        resolveWikidataWebsiteAndPhoto(wikidataId).first
 
     suspend fun resolveWikidataWebsiteAndPhoto(wikidataId: String): Pair<String?, String?> =
         withContext(Dispatchers.IO) {
@@ -165,7 +175,7 @@ class PlacePhotoResolver @Inject constructor(
         var connection: HttpURLConnection? = null
         return try {
             val endpoint = "https://commons.wikimedia.org/w/api.php?action=query" +
-                "&generator=geosearch&ggsprimary=all&ggsnamespace=6&ggsradius=150" +
+                "&generator=geosearch&ggsprimary=all&ggsnamespace=6&ggsradius=45" +
                 "&ggscoord=$lat|$lon&ggslimit=3&prop=imageinfo&iiprop=url&iiurlwidth=500&format=json"
             connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -264,9 +274,21 @@ class PlacePhotoResolver @Inject constructor(
 
     companion object {
         private const val USER_AGENT = "OfflineMapsAndroid/1.0 (https://github.com/Timofeymelehin/offline-maps)"
-        private const val MAX_HTML_PREVIEW_BYTES = 32 * 1024
+        private const val MAX_HTML_PREVIEW_BYTES = 64 * 1024
         private const val MAX_IMAGE_BYTES = 3 * 1024 * 1024
         private val json = Json { ignoreUnknownKeys = true }
+
+        private val LANDMARK_CATEGORIES = setOf(
+            "museum", "attraction", "monument", "memorial", "viewpoint",
+            "theatre", "cinema", "library", "art_gallery",
+            "place_of_worship", "church", "mosque",
+            "park", "garden", "castle", "palace", "bridge",
+            "station", "railway", "aerodrome", "airport",
+            "university", "city", "town", "village", "river", "lake", "peak", "water"
+        )
+
+        fun isLandmarkCategory(categoryKey: String): Boolean =
+            categoryKey.trim().lowercase() in LANDMARK_CATEGORIES
 
         private val META_TAG_REGEX = Regex("""<meta\s+[^>]*>""", RegexOption.IGNORE_CASE)
         private val PROP_OR_NAME_REGEX = Regex("""(?:property|name)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)

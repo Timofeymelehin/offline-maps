@@ -119,8 +119,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -198,6 +200,8 @@ import kotlin.math.roundToInt
 
 private const val SOURCE_TRAFFIC = "source_traffic_flow"
 private const val LAYER_TRAFFIC = "layer_traffic_flow"
+private const val SOURCE_TRAFFIC_INCIDENTS_RASTER = "source_traffic_incidents_raster"
+private const val LAYER_TRAFFIC_INCIDENTS_RASTER = "layer_traffic_incidents_raster"
 private const val LAYER_HOUSENUMBERS = "layer_housenumbers"
 private const val LAYER_VECTOR_POI_ICONS = "layer_vector_poi_icons"
 private const val SOURCE_MAP_POIS = "source_map_pois"
@@ -1056,6 +1060,7 @@ fun OfflineMapScreen(
             currentMode = state.trafficConfig.providerMode,
             currentTomTomKey = state.trafficConfig.tomTomApiKey,
             currentCustomUrl = state.trafficConfig.customTileUrl,
+            onTestTomTomKey = viewModel::testTomTomApiKey,
             onDismiss = { showTrafficSettingsDialog = false },
             onSave = { mode, key, url ->
                 viewModel.updateTrafficConfig(mode, key, url)
@@ -2109,12 +2114,18 @@ private fun TrafficSettingsDialog(
     currentMode: TrafficProviderMode,
     currentTomTomKey: String,
     currentCustomUrl: String,
+    onTestTomTomKey: suspend (String) -> Result<Unit>,
     onDismiss: () -> Unit,
     onSave: (TrafficProviderMode, String, String) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var mode by remember { mutableStateOf(currentMode) }
     var tomTomKey by remember { mutableStateOf(currentTomTomKey) }
     var customUrl by remember { mutableStateOf(currentCustomUrl) }
+    var isTestingKey by remember { mutableStateOf(false) }
+    var testStatusText by remember { mutableStateOf<String?>(null) }
+    var testStatusOk by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2144,13 +2155,69 @@ private fun TrafficSettingsDialog(
                 if (mode == TrafficProviderMode.TOMTOM_FREE_KEY) {
                     OutlinedTextField(
                         value = tomTomKey,
-                        onValueChange = { tomTomKey = it },
+                        onValueChange = {
+                            tomTomKey = it
+                            if (it.isNotBlank()) mode = TrafficProviderMode.TOMTOM_FREE_KEY
+                            testStatusText = null
+                        },
                         label = { Text("TomTom API Key") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://developer.tomtom.com/user/register"))
+                                    )
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Получить ключ", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                if (!isTestingKey) {
+                                    isTestingKey = true
+                                    testStatusText = null
+                                    scope.launch {
+                                        onTestTomTomKey(tomTomKey)
+                                            .onSuccess {
+                                                testStatusOk = true
+                                                testStatusText = "Ключ работает ✓"
+                                            }
+                                            .onFailure { err ->
+                                                testStatusOk = false
+                                                testStatusText = err.message ?: "Ошибка проверки ключа"
+                                            }
+                                        isTestingKey = false
+                                    }
+                                }
+                            },
+                            enabled = !isTestingKey && tomTomKey.isNotBlank(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                if (isTestingKey) "Проверка…" else "Проверить",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    testStatusText?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (testStatusOk) Color(0xFF66BB6A) else Color(0xFFEF5350)
+                        )
+                    }
                     Text(
-                        "Бесплатный ключ выдаётся на developer.tomtom.com.",
+                        "Бесплатный ключ выдаётся на developer.tomtom.com (без карты).",
                         style = MaterialTheme.typography.labelSmall
                     )
                 }
@@ -2247,20 +2314,27 @@ private fun buildStyleBuilder(region: OfflineRegion?, isNightMap: Boolean = fals
 
 private fun trafficLayerKey(state: MapUiState): String = when {
     !state.trafficConfig.isEnabled -> "OFF"
-    !state.trafficTileUrl.isNullOrBlank() -> "${state.trafficTileUrl}#${state.trafficRefreshToken}"
+    !state.trafficTileUrl.isNullOrBlank() ->
+        "${state.trafficTileUrl}|${state.trafficIncidentTileUrl.orEmpty()}|${state.isNightMap}#${state.trafficRefreshToken}"
     else -> "MARKERS_ONLY"
 }
 
 private fun syncTrafficRasterLayer(style: Style, state: MapUiState): String {
     val key = trafficLayerKey(state)
+    runCatching { style.removeLayer(LAYER_TRAFFIC_INCIDENTS_RASTER) }
+    runCatching { style.removeSource(SOURCE_TRAFFIC_INCIDENTS_RASTER) }
     runCatching { style.removeLayer(LAYER_TRAFFIC) }
     runCatching { style.removeSource(SOURCE_TRAFFIC) }
 
     val baseUrl = state.trafficTileUrl
     if (state.trafficConfig.isEnabled && !baseUrl.isNullOrBlank()) {
-        val separator = if (baseUrl.contains('?')) '&' else '?'
-        val versionedUrl = "$baseUrl${separator}r=${state.trafficRefreshToken}"
-        val tileSet = TileSet("2.1.0", versionedUrl)
+        val resolvedUrl = if (baseUrl.contains("api.tomtom.com", ignoreCase = true)) {
+            baseUrl
+        } else {
+            val separator = if (baseUrl.contains('?')) '&' else '?'
+            "$baseUrl${separator}r=${state.trafficRefreshToken}"
+        }
+        val tileSet = TileSet("2.1.0", resolvedUrl)
         val source = RasterSource(SOURCE_TRAFFIC, tileSet, 256)
         val layer = RasterLayer(LAYER_TRAFFIC, SOURCE_TRAFFIC).withProperties(
             PropertyFactory.rasterOpacity(0.92f)
@@ -2270,6 +2344,21 @@ private fun syncTrafficRasterLayer(style: Style, state: MapUiState): String {
             style.getLayer(LAYER_ROUTE_CASING) != null -> style.addLayerBelow(layer, LAYER_ROUTE_CASING)
             style.getLayer(LAYER_TRACK) != null -> style.addLayerBelow(layer, LAYER_TRACK)
             else -> style.addLayer(layer)
+        }
+
+        val incidentUrl = state.trafficIncidentTileUrl
+        if (!incidentUrl.isNullOrBlank()) {
+            val incTileSet = TileSet("2.1.0", incidentUrl)
+            val incSource = RasterSource(SOURCE_TRAFFIC_INCIDENTS_RASTER, incTileSet, 256)
+            val incLayer = RasterLayer(LAYER_TRAFFIC_INCIDENTS_RASTER, SOURCE_TRAFFIC_INCIDENTS_RASTER).withProperties(
+                PropertyFactory.rasterOpacity(0.95f)
+            )
+            style.addSource(incSource)
+            when {
+                style.getLayer(LAYER_ROUTE_CASING) != null -> style.addLayerBelow(incLayer, LAYER_ROUTE_CASING)
+                style.getLayer(LAYER_TRACK) != null -> style.addLayerBelow(incLayer, LAYER_TRACK)
+                else -> style.addLayer(incLayer)
+            }
         }
     }
     return key

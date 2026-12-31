@@ -2,6 +2,10 @@ package com.offlinemaps.phone.traffic
 
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -22,12 +26,15 @@ data class TrafficConfig(
     val tomTomApiKey: String = "",
     val customTileUrl: String = ""
 ) {
-    fun resolveTileUrlTemplate(): String? = when (providerMode) {
+    fun resolveTileUrlTemplate(isNightMap: Boolean = false): String? = when (providerMode) {
         TrafficProviderMode.LOCAL_ONLY -> null
         TrafficProviderMode.TOMTOM_FREE_KEY -> {
             val key = tomTomApiKey.trim()
             if (key.isEmpty()) null
-            else "https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{z}/{x}/{y}.png?key=$key&thickness=6"
+            else {
+                val style = if (isNightMap) "relative0-dark" else "relative0"
+                "https://api.tomtom.com/traffic/map/4/tile/flow/$style/{z}/{x}/{y}.png?key=$key&thickness=8&tileSize=256"
+            }
         }
         TrafficProviderMode.CUSTOM_XYZ_URL -> {
             val url = customTileUrl.trim()
@@ -37,6 +44,15 @@ data class TrafficConfig(
                 null
             }
         }
+    }
+
+    fun resolveIncidentTileUrlTemplate(): String? = when (providerMode) {
+        TrafficProviderMode.TOMTOM_FREE_KEY -> {
+            val key = tomTomApiKey.trim()
+            if (key.isEmpty()) null
+            else "https://api.tomtom.com/traffic/map/4/tile/incidents/s3/{z}/{x}/{y}.png?key=$key"
+        }
+        else -> null
     }
 }
 
@@ -65,6 +81,33 @@ class TrafficPreferences @Inject constructor(
             .putString(KEY_TOMTOM, config.tomTomApiKey.trim())
             .putString(KEY_CUSTOM_URL, config.customTileUrl.trim())
             .apply()
+    }
+
+    suspend fun validateTomTomKey(rawKey: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanKey = rawKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Введите API-ключ TomTom"))
+        }
+        var connection: HttpURLConnection? = null
+        try {
+            val url = "https://api.tomtom.com/traffic/map/4/tile/flow/relative0/12/2548/1271.png?key=$cleanKey&thickness=8&tileSize=256"
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = 6_000
+                setRequestProperty("User-Agent", "OfflineMapsAndroid/1.0")
+            }
+            val code = connection.responseCode
+            when (code) {
+                in 200..299 -> Result.success(Unit)
+                401, 403 -> Result.failure(IllegalArgumentException("Неверный ключ TomTom (HTTP $code)"))
+                else -> Result.failure(IllegalStateException("Ошибка TomTom (HTTP $code)"))
+            }
+        } catch (_: Throwable) {
+            Result.failure(IllegalStateException("Нет сети или сервер недоступен"))
+        } finally {
+            connection?.disconnect()
+        }
     }
 
     companion object {

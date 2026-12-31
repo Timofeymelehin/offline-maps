@@ -91,6 +91,7 @@ data class MapUiState(
     val areaDownloadProgress: InstallProgress? = null,
     val trafficConfig: TrafficConfig = TrafficConfig(),
     val trafficTileUrl: String? = null,
+    val trafficIncidentTileUrl: String? = null,
     val trafficRefreshToken: Int = 0,
     val selectedPlace: MapPlace? = null,
     val isEnrichingSelectedPlace: Boolean = false,
@@ -158,7 +159,8 @@ class MapViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(
         MapUiState(
             trafficConfig = initialTraffic,
-            trafficTileUrl = initialTraffic.resolveTileUrlTemplate()
+            trafficTileUrl = initialTraffic.resolveTileUrlTemplate(),
+            trafficIncidentTileUrl = initialTraffic.resolveIncidentTileUrlTemplate()
         )
     )
     val uiState: StateFlow<MapUiState> = _uiState.asStateFlow()
@@ -349,9 +351,11 @@ class MapViewModel @Inject constructor(
 
     fun setMapLayerStyle(style: MapLayerStyle) {
         _uiState.update {
+            val isNight = style == MapLayerStyle.NIGHT
             it.copy(
                 mapLayerStyle = style,
-                isNightMap = style == MapLayerStyle.NIGHT,
+                isNightMap = isNight,
+                trafficTileUrl = it.trafficConfig.resolveTileUrlTemplate(isNightMap = isNight),
                 lastGpxMessage = "Слой карты: ${style.labelRu}"
             )
         }
@@ -486,11 +490,13 @@ class MapViewModel @Inject constructor(
         val current = _uiState.value.trafficConfig
         val updated = current.copy(isEnabled = !current.isEnabled)
         trafficPreferences.save(updated)
-        val tileUrl = updated.resolveTileUrlTemplate()
+        val tileUrl = updated.resolveTileUrlTemplate(isNightMap = _uiState.value.isNightMap)
+        val incidentUrl = updated.resolveIncidentTileUrlTemplate()
         _uiState.update {
             it.copy(
                 trafficConfig = updated,
                 trafficTileUrl = tileUrl,
+                trafficIncidentTileUrl = incidentUrl,
                 trafficRefreshToken = it.trafficRefreshToken + 1,
                 lastGpxMessage = when {
                     !updated.isEnabled -> "Слой пробок выключен"
@@ -514,17 +520,21 @@ class MapViewModel @Inject constructor(
             customTileUrl = customUrl.trim()
         )
         trafficPreferences.save(updated)
-        val tileUrl = updated.resolveTileUrlTemplate()
+        val tileUrl = updated.resolveTileUrlTemplate(isNightMap = _uiState.value.isNightMap)
+        val incidentUrl = updated.resolveIncidentTileUrlTemplate()
         _uiState.update {
             it.copy(
                 trafficConfig = updated,
                 trafficTileUrl = tileUrl,
+                trafficIncidentTileUrl = incidentUrl,
                 trafficRefreshToken = it.trafficRefreshToken + 1,
                 lastGpxMessage = if (tileUrl != null) "Источник пробок обновлён" else "Режим локальных отметок"
             )
         }
         syncTrafficRefreshLoop()
     }
+
+    suspend fun testTomTomApiKey(key: String): Result<Unit> = trafficPreferences.validateTomTomKey(key)
 
     fun reportTrafficIncident(category: String, label: String, fallbackPoint: GeoPoint?) {
         val target = _uiState.value.currentLocation?.point ?: fallbackPoint ?: return
@@ -804,37 +814,52 @@ class MapViewModel @Inject constructor(
 
     fun selectPlace(place: MapPlace) {
         enrichPlaceJob?.cancel()
-        _uiState.update { it.copy(selectedPlace = place, isEnrichingSelectedPlace = false) }
+        val rawDetails = PlaceDetailsCodec.decodeFromSubtitle(place.subtitle)
+        val isStaleBadPhoto = !place.isSavedWaypoint &&
+            !PlacePhotoResolver.isLandmarkCategory(place.categoryKey) &&
+            rawDetails.photoUrl?.let { url ->
+                url.contains("wikimedia.org", ignoreCase = true) ||
+                    url.contains("wikipedia.org", ignoreCase = true)
+            } == true
+        val initialDetails = if (isStaleBadPhoto) rawDetails.copy(photoUrl = null) else rawDetails
+        val sanitizedPlace = if (isStaleBadPhoto) {
+            place.copy(subtitle = PlaceDetailsCodec.encodeToSubtitle(initialDetails))
+        } else {
+            place
+        }
+        _uiState.update { it.copy(selectedPlace = sanitizedPlace, isEnrichingSelectedPlace = false) }
 
-        val initialDetails = PlaceDetailsCodec.decodeFromSubtitle(place.subtitle)
-        val needsEnrichment = !place.isSavedWaypoint && (
+        val needsEnrichment = !sanitizedPlace.isSavedWaypoint && (
             initialDetails.address.isNullOrBlank() ||
                 initialDetails.website.isNullOrBlank() ||
                 initialDetails.photoUrl.isNullOrBlank() ||
-                place.name == "Точка на карте" ||
-                place.name.startsWith("Дом ")
+                sanitizedPlace.name == "Точка на карте" ||
+                sanitizedPlace.name.startsWith("Дом ")
             )
         if (!needsEnrichment) return
 
         enrichPlaceJob = viewModelScope.launch {
             _uiState.update { it.copy(isEnrichingSelectedPlace = true) }
             try {
-                var activeSelectionId = place.id
-                var merged = place
+                var activeSelectionId = sanitizedPlace.id
+                var merged = sanitizedPlace
                 var details = initialDetails
+                var websiteFromBrandOnly = false
                 val isGenericName = { name: String ->
                     name == "Точка на карте" || name.startsWith("Дом ")
                 }
 
                 // 1. Tiny exact OSM 0.6 lookup to recover website, VK/Telegram, hours, phone, image, wikidata.
                 var wikidataId: String? = null
+                var brandWikidataId: String? = null
                 if (details.website.isNullOrBlank() || details.photoUrl.isNullOrBlank() ||
                     details.address.isNullOrBlank() || details.openingHours.isNullOrBlank() ||
                     details.phone.isNullOrBlank() || isGenericName(merged.name)
                 ) {
-                    val exact = overpassPoiLoader.findExactPlaceNear(place.point, place.name)
+                    val exact = overpassPoiLoader.findExactPlaceNear(sanitizedPlace.point, sanitizedPlace.name)
                     if (exact != null) {
                         wikidataId = exact.wikidataId
+                        brandWikidataId = exact.brandWikidataId
                         val exactDetails = PlaceDetailsCodec.decodeFromSubtitle(exact.place.subtitle)
                         details = PlaceDetails(
                             address = details.address ?: exactDetails.address,
@@ -847,7 +872,7 @@ class MapViewModel @Inject constructor(
                         val updatedSubtitle = PlaceDetailsCodec.encodeToSubtitle(details)
                         val useExactIdentity = isGenericName(merged.name)
                         merged = if (useExactIdentity) {
-                            exact.place.copy(point = place.point, subtitle = updatedSubtitle ?: exact.place.subtitle)
+                            exact.place.copy(point = sanitizedPlace.point, subtitle = updatedSubtitle ?: exact.place.subtitle)
                         } else {
                             merged.copy(
                                 subtitle = updatedSubtitle ?: merged.subtitle,
@@ -861,7 +886,7 @@ class MapViewModel @Inject constructor(
                     }
                 }
 
-                // 2. Wikidata P856 (official website) & P18 (photo) when OSM links wikidata / brand:wikidata.
+                // 2. Exact `wikidata` gives both website & photo; `brand:wikidata` gives ONLY website (never another branch's photo).
                 if (wikidataId != null && (details.website.isNullOrBlank() || details.photoUrl.isNullOrBlank())) {
                     val (wikiSite, wikiPhoto) = photoResolver.resolveWikidataWebsiteAndPhoto(wikidataId)
                     if (!wikiSite.isNullOrBlank() || !wikiPhoto.isNullOrBlank()) {
@@ -876,11 +901,23 @@ class MapViewModel @Inject constructor(
                             _uiState.update { it.copy(selectedPlace = merged) }
                         }
                     }
+                } else if (brandWikidataId != null && details.website.isNullOrBlank()) {
+                    val brandSite = photoResolver.resolveWikidataWebsiteOnly(brandWikidataId)
+                    if (!brandSite.isNullOrBlank()) {
+                        websiteFromBrandOnly = true
+                        details = details.copy(website = brandSite)
+                        val updatedSubtitle = PlaceDetailsCodec.encodeToSubtitle(details)
+                        merged = merged.copy(subtitle = updatedSubtitle ?: merged.subtitle)
+                        if (_uiState.value.selectedPlace?.id == activeSelectionId) {
+                            activeSelectionId = merged.id
+                            _uiState.update { it.copy(selectedPlace = merged) }
+                        }
+                    }
                 }
 
                 // 3. Nominatim reverse lookup if address is still missing or name is still generic.
                 if (details.address.isNullOrBlank() || isGenericName(merged.name)) {
-                    val enriched = placeSearcher.reverseLookup(place.point)
+                    val enriched = placeSearcher.reverseLookup(sanitizedPlace.point)
                     if (enriched != null) {
                         val enrichedDetails = PlaceDetailsCodec.decodeFromSubtitle(enriched.subtitle)
                         details = PlaceDetails(
@@ -898,7 +935,7 @@ class MapViewModel @Inject constructor(
                                 categoryLabelRu = if (merged.categoryLabelRu == "Место") enriched.categoryLabelRu else merged.categoryLabelRu
                             )
                         } else {
-                            enriched.copy(point = place.point, subtitle = updatedSubtitle ?: enriched.subtitle)
+                            enriched.copy(point = sanitizedPlace.point, subtitle = updatedSubtitle ?: enriched.subtitle)
                         }
                         if (_uiState.value.selectedPlace?.id == activeSelectionId) {
                             activeSelectionId = merged.id
@@ -907,9 +944,13 @@ class MapViewModel @Inject constructor(
                     }
                 }
 
-                // 4. Resolve photo via og:image -> Russian Wikipedia -> Commons Geosearch (500px).
+                // 4. Resolve photo (skipping og:image for brand-only URLs and Wikipedia/Commons for non-landmarks).
                 if (details.photoUrl.isNullOrBlank()) {
-                    val resolvedPhoto = photoResolver.resolvePhotoUrl(merged, details)
+                    val resolvedPhoto = photoResolver.resolvePhotoUrl(
+                        place = merged,
+                        details = details,
+                        allowWebsiteOgImage = !websiteFromBrandOnly
+                    )
                     if (!resolvedPhoto.isNullOrBlank()) {
                         details = details.copy(photoUrl = resolvedPhoto)
                         val updatedSubtitle = PlaceDetailsCodec.encodeToSubtitle(details)
