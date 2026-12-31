@@ -1,20 +1,26 @@
 package com.offlinemaps.data.location
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.location.LocationRequest
+import android.location.OnNmeaMessageListener
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import com.offlinemaps.core.contract.LocationProvider
 import com.offlinemaps.core.filter.KalmanLocationFilter
 import com.offlinemaps.core.filter.LocationFilter
+import com.offlinemaps.core.geo.NmeaGsvParser
 import com.offlinemaps.core.model.ConstellationCounts
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.GnssStatusInfo
@@ -121,6 +127,10 @@ class AndroidGnssLocationProvider @Inject constructor(
 
     @SuppressLint("MissingPermission")
     override fun locationUpdates(profile: PowerProfile): Flow<LocationFix> = callbackFlow {
+        val hasFineLocation = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
         val hasGps = runCatching { locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)
         val hasFused = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             runCatching { locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
@@ -144,8 +154,38 @@ class AndroidGnssLocationProvider @Inject constructor(
         }
 
         val mainHandler = Handler(Looper.getMainLooper())
-        val currentGpsCancel = CancellationSignal()
         val currentFusedCancel = CancellationSignal()
+        val nmeaParser = NmeaGsvParser()
+        var lastGnssStatusWithSatsMs = 0L
+        var lastNmeaWithSatsMs = 0L
+
+        fun publishSatelliteState(visible: Int, used: Int, counts: ConstellationCounts) {
+            satellitesVisible = visible
+            satellitesUsed = used
+            lastConstellations = counts
+
+            if (lastGnssFixTimestampMs == null) {
+                val elapsed = SystemClock.elapsedRealtime() - startedAtMs
+                _gnssStatus.value = if (visible > 0 || used > 0) {
+                    GnssStatusInfo.Acquiring(visible, used, counts)
+                } else {
+                    GnssStatusInfo.ColdStart(elapsed, visible, counts)
+                }
+            } else {
+                when (val current = _gnssStatus.value) {
+                    is GnssStatusInfo.Locked -> _gnssStatus.value = current.copy(
+                        satellitesVisible = visible,
+                        satellitesUsed = used,
+                        constellations = counts
+                    )
+                    is GnssStatusInfo.SignalLost -> _gnssStatus.value = current.copy(
+                        satellitesVisible = visible,
+                        constellations = counts
+                    )
+                    else -> Unit
+                }
+            }
+        }
 
         val gnssCallback = object : GnssStatus.Callback() {
             override fun onSatelliteStatusChanged(status: GnssStatus) {
@@ -167,31 +207,24 @@ class AndroidGnssLocationProvider @Inject constructor(
                         else -> other++
                     }
                 }
-                satellitesVisible = visible
-                satellitesUsed = used
+                val now = SystemClock.elapsedRealtime()
                 val counts = ConstellationCounts(gps, glonass, galileo, beidou, other)
-                lastConstellations = counts
+                if (visible > 0) {
+                    lastGnssStatusWithSatsMs = now
+                    publishSatelliteState(visible, used, counts)
+                } else if (now - lastNmeaWithSatsMs > 5_000L) {
+                    publishSatelliteState(0, 0, counts)
+                }
+            }
+        }
 
-                if (lastGnssFixTimestampMs == null) {
-                    val elapsed = SystemClock.elapsedRealtime() - startedAtMs
-                    _gnssStatus.value = if (used > 0 || visible >= 4) {
-                        GnssStatusInfo.Acquiring(visible, used, counts)
-                    } else {
-                        GnssStatusInfo.ColdStart(elapsed, visible, counts)
-                    }
-                } else {
-                    when (val current = _gnssStatus.value) {
-                        is GnssStatusInfo.Locked -> _gnssStatus.value = current.copy(
-                            satellitesVisible = visible,
-                            satellitesUsed = used,
-                            constellations = counts
-                        )
-                        is GnssStatusInfo.SignalLost -> _gnssStatus.value = current.copy(
-                            satellitesVisible = visible,
-                            constellations = counts
-                        )
-                        else -> Unit
-                    }
+        val nmeaListener = OnNmeaMessageListener { message, _ ->
+            val now = SystemClock.elapsedRealtime()
+            val counts = nmeaParser.ingest(message, now) ?: return@OnNmeaMessageListener
+            if (counts.total > 0) {
+                lastNmeaWithSatsMs = now
+                if (now - lastGnssStatusWithSatsMs > 4_000L) {
+                    publishSatelliteState(counts.total, satellitesUsed, counts)
                 }
             }
         }
@@ -203,23 +236,36 @@ class AndroidGnssLocationProvider @Inject constructor(
                 if (gnssAge < SIGNAL_LOST_TIMEOUT_MS) return
             }
 
+            val extraSats = if (isPrimaryGnss) location.extras?.getInt("satellites", 0) ?: 0 else 0
+            val effectiveUsed = if (isPrimaryGnss) maxOf(satellitesUsed, extraSats) else satellitesUsed
+            val effectiveVisible = if (isPrimaryGnss) maxOf(satellitesVisible, effectiveUsed) else satellitesVisible
+
             val raw = location.toLocationFix(
-                satellitesUsed = if (isPrimaryGnss) satellitesUsed else 0,
+                satellitesUsed = if (isPrimaryGnss) effectiveUsed else 0,
                 isStale = false
             )
             val filtered = filter.process(raw) ?: raw.copy(isFiltered = false)
 
+            lastAnyFixTimestampMs = filtered.timestampMs
             if (isPrimaryGnss) {
                 lastGnssFixTimestampMs = filtered.timestampMs
+                satellitesUsed = effectiveUsed
+                satellitesVisible = effectiveVisible
+                _gnssStatus.value = GnssStatusInfo.Locked(
+                    satellitesVisible = effectiveVisible,
+                    satellitesUsed = effectiveUsed,
+                    accuracyMeters = filtered.accuracyMeters,
+                    constellations = lastConstellations
+                )
+            } else if (lastGnssFixTimestampMs == null) {
+                // Keep status honest on FUSED/PASSIVE indoor fixes instead of falsely reporting Locked (0 sats).
+                val elapsed = SystemClock.elapsedRealtime() - startedAtMs
+                _gnssStatus.value = if (satellitesVisible > 0 || satellitesUsed > 0) {
+                    GnssStatusInfo.Acquiring(satellitesVisible, satellitesUsed, lastConstellations)
+                } else {
+                    GnssStatusInfo.ColdStart(elapsed, satellitesVisible, lastConstellations)
+                }
             }
-            lastAnyFixTimestampMs = filtered.timestampMs
-
-            _gnssStatus.value = GnssStatusInfo.Locked(
-                satellitesVisible = satellitesVisible,
-                satellitesUsed = if (isPrimaryGnss) satellitesUsed else 0,
-                accuracyMeters = filtered.accuracyMeters,
-                constellations = lastConstellations
-            )
 
             scope.launch {
                 lastLocationDao.saveLastLocation(filtered.toEntity())
@@ -290,32 +336,50 @@ class AndroidGnssLocationProvider @Inject constructor(
         }
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                if (hasGps) {
-                    locationManager.registerGnssStatusCallback(context.mainExecutor, gnssCallback)
+            if (hasGps && hasFineLocation) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val gpsRequest = LocationRequest.Builder(1_000L)
+                        .setMinUpdateIntervalMillis(1_000L)
+                        .setMinUpdateDistanceMeters(0f)
+                        .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY)
+                        .build()
                     runCatching {
-                        locationManager.getCurrentLocation(
+                        locationManager.requestLocationUpdates(
                             LocationManager.GPS_PROVIDER,
-                            currentGpsCancel,
-                            context.mainExecutor
-                        ) { loc ->
-                            if (loc != null) acceptFix(loc, isPrimaryGnss = true)
-                        }
+                            gpsRequest,
+                            context.mainExecutor,
+                            gpsListener
+                        )
+                    }
+                } else {
+                    runCatching {
+                        locationManager.requestLocationUpdates(
+                            LocationManager.GPS_PROVIDER,
+                            1_000L,
+                            0f,
+                            gpsListener,
+                            mainHandler.looper
+                        )
                     }
                 }
-            } else if (hasGps) {
-                @Suppress("DEPRECATION")
-                locationManager.registerGnssStatusCallback(gnssCallback, mainHandler)
-            }
 
-            if (hasGps) {
-                locationManager.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER,
-                    profile.minTimeMs.coerceAtMost(2_000L),
-                    0f,
-                    gpsListener,
-                    mainHandler.looper
-                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching {
+                        locationManager.registerGnssStatusCallback(context.mainExecutor, gnssCallback)
+                    }
+                    runCatching {
+                        locationManager.addNmeaListener(context.mainExecutor, nmeaListener)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    runCatching {
+                        locationManager.registerGnssStatusCallback(gnssCallback, mainHandler)
+                    }
+                    @Suppress("DEPRECATION")
+                    runCatching {
+                        locationManager.addNmeaListener(nmeaListener, mainHandler)
+                    }
+                }
             }
 
             // AOSP FUSED_PROVIDER fallback (Android 12+) gives instant indoor fix while waiting for GNSS.
@@ -355,12 +419,12 @@ class AndroidGnssLocationProvider @Inject constructor(
         }
 
         awaitClose {
-            currentGpsCancel.cancel()
             currentFusedCancel.cancel()
             watchdogJob.cancel()
             runCatching { locationManager.removeUpdates(gpsListener) }
             runCatching { locationManager.removeUpdates(fallbackListener) }
             runCatching { locationManager.unregisterGnssStatusCallback(gnssCallback) }
+            runCatching { locationManager.removeNmeaListener(nmeaListener) }
         }
     }
 

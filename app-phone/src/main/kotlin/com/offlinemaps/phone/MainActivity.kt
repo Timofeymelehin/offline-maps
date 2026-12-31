@@ -1,8 +1,10 @@
 package com.offlinemaps.phone
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -60,7 +62,12 @@ class MainActivity : ComponentActivity() {
                             add(Manifest.permission.POST_NOTIFICATIONS)
                         }
                     }
-                    permissionLauncher.launch(perms.toTypedArray())
+                    val missing = perms.filter { perm ->
+                        ContextCompat.checkSelfPermission(this@MainActivity, perm) != PackageManager.PERMISSION_GRANTED
+                    }
+                    if (missing.isNotEmpty()) {
+                        permissionLauncher.launch(missing.toTypedArray())
+                    }
                 }
 
                 val navController = rememberNavController()

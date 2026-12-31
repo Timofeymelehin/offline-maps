@@ -401,12 +401,22 @@ fun OfflineMapScreen(
         updateGeoJsonSources(style, state, currentZoom)
     }
 
+    var wasPaused by remember { mutableStateOf(false) }
     DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> mapView.onStart()
-                Lifecycle.Event.ON_RESUME -> mapView.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
+                Lifecycle.Event.ON_RESUME -> {
+                    mapView.onResume()
+                    if (wasPaused) {
+                        wasPaused = false
+                        viewModel.onAppResumed()
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    wasPaused = true
+                    mapView.onPause()
+                }
                 Lifecycle.Event.ON_STOP -> mapView.onStop()
                 Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
                 else -> Unit
@@ -643,7 +653,9 @@ fun OfflineMapScreen(
                 status = state.gnssStatus,
                 isStale = state.currentLocation?.isStale == true,
                 accuracyMeters = state.currentLocation?.accuracyMeters,
-                regionName = state.activeRegion?.name ?: "OpenFreeMap (онлайн / кэш)"
+                hasFinePermission = viewModel.hasFineLocationPermission(),
+                regionName = state.activeRegion?.name ?: "OpenFreeMap (онлайн / кэш)",
+                onClick = viewModel::onGnssBannerTapped
             )
 
             if (state.isNavigatingRoute && state.previewRoute?.steps?.isNotEmpty() == true) {
@@ -2268,37 +2280,52 @@ private fun GnssStatusBanner(
     status: GnssStatusInfo,
     isStale: Boolean,
     accuracyMeters: Float?,
-    regionName: String
+    hasFinePermission: Boolean,
+    regionName: String,
+    onClick: () -> Unit
 ) {
-    val (icon, label, tint) = when (status) {
-        is GnssStatusInfo.Disabled -> Triple(Icons.Default.GpsOff, "GPS выключен", Color(0xFFEF5350))
-        is GnssStatusInfo.ColdStart -> Triple(
-            Icons.Default.GpsNotFixed,
-            "Холодный старт (${status.satellitesVisible} сп.)",
-            Color(0xFFFFB300)
-        )
-        is GnssStatusInfo.Acquiring -> Triple(
-            Icons.Default.GpsNotFixed,
-            "Поиск сигнала (${status.satellitesUsed}/${status.satellitesVisible} сп.)",
-            Color(0xFFFFB300)
-        )
-        is GnssStatusInfo.Locked -> Triple(
-            Icons.Default.GpsFixed,
-            "GNSS ±${accuracyMeters?.roundToInt() ?: status.accuracyMeters.roundToInt()} м (${status.satellitesUsed} сп.)",
-            Color(0xFF66BB6A)
-        )
-        is GnssStatusInfo.SignalLost -> Triple(
-            Icons.Default.GpsOff,
-            "Нет сигнала — кэш",
-            Color(0xFFFF7043)
-        )
+    val accSuffix = if (accuracyMeters != null && !isStale) " • ±${accuracyMeters.roundToInt()} м" else ""
+    val (icon, label, tint) = if (!hasFinePermission) {
+        Triple(Icons.Default.GpsOff, "Включите точный GPS", Color(0xFFEF5350))
+    } else {
+        when (status) {
+            is GnssStatusInfo.Disabled -> Triple(Icons.Default.GpsOff, "GPS выключен", Color(0xFFEF5350))
+            is GnssStatusInfo.ColdStart -> Triple(
+                Icons.Default.GpsNotFixed,
+                "Холодный старт (${status.satellitesVisible} сп.)$accSuffix",
+                Color(0xFFFFB300)
+            )
+            is GnssStatusInfo.Acquiring -> Triple(
+                Icons.Default.GpsNotFixed,
+                "Поиск сигнала (${status.satellitesUsed}/${status.satellitesVisible} сп.)$accSuffix",
+                Color(0xFFFFB300)
+            )
+            is GnssStatusInfo.Locked -> {
+                val satText = if (status.satellitesVisible > 0) {
+                    "${status.satellitesUsed}/${status.satellitesVisible} сп."
+                } else {
+                    "${status.satellitesUsed} сп."
+                }
+                Triple(
+                    Icons.Default.GpsFixed,
+                    "GNSS ±${accuracyMeters?.roundToInt() ?: status.accuracyMeters.roundToInt()} м ($satText)",
+                    Color(0xFF66BB6A)
+                )
+            }
+            is GnssStatusInfo.SignalLost -> Triple(
+                Icons.Default.GpsOff,
+                "Нет сигнала — кэш",
+                Color(0xFFFF7043)
+            )
+        }
     }
     val counts = status.constellationsOrEmpty()
 
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-        tonalElevation = 4.dp
+        tonalElevation = 4.dp,
+        modifier = Modifier.clickable(onClick = onClick)
     ) {
         Row(
             modifier = Modifier

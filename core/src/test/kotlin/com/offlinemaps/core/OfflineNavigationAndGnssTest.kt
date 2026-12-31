@@ -3,6 +3,7 @@ package com.offlinemaps.core
 import com.offlinemaps.core.filter.KalmanLocationFilter
 import com.offlinemaps.core.geo.DouglasPeucker
 import com.offlinemaps.core.geo.GeoMath
+import com.offlinemaps.core.geo.NmeaGsvParser
 import com.offlinemaps.core.geo.TrackDeltaEncoder
 import com.offlinemaps.core.gpx.GpxCodec
 import com.offlinemaps.core.model.ConstellationCounts
@@ -49,6 +50,40 @@ class OfflineNavigationAndGnssTest {
         assertEquals(counts, GnssStatusInfo.Acquiring(satellitesVisible = 19, satellitesUsed = 8, constellations = counts).constellationsOrEmpty())
         assertEquals(counts, GnssStatusInfo.Locked(satellitesVisible = 19, satellitesUsed = 12, accuracyMeters = 4.5f, constellations = counts).constellationsOrEmpty())
         assertEquals(counts, GnssStatusInfo.SignalLost(lastFixTimestampMs = 1000L, satellitesVisible = 2, constellations = counts).constellationsOrEmpty())
+    }
+
+    @Test
+    fun nmeaGsvParserHandlesMultiConstellationDualFrequencyAndExpiry() {
+        val parser = NmeaGsvParser(staleMs = 8_000L)
+
+        // Initial 1 Hz burst across constellations
+        val c1 = parser.ingest("\$GPGSV,3,1,11,03,32,200,30*71", nowMs = 1_000L)
+        assertEquals(ConstellationCounts(gps = 11), c1)
+
+        // Dual-frequency L5 GPS sentence within same epoch (< 900 ms) must not shrink count
+        val c2 = parser.ingest("\$GPGSV,1,1,04,03,32,200,28*72", nowMs = 1_100L)
+        assertEquals(ConstellationCounts(gps = 11), c2)
+
+        // GLONASS, Galileo, BeiDou, QZSS
+        parser.ingest("\$GLGSV,2,1,07,65,40,120,25*65", nowMs = 1_150L)
+        parser.ingest("\$GAGSV,2,1,05,01,50,150,27*66", nowMs = 1_200L)
+        parser.ingest("\$GBGSV,2,1,06,20,60,180,29*67", nowMs = 1_250L)
+        val all = parser.ingest("\$GQGSV,1,1,02,193,10,080,15*68", nowMs = 1_300L)
+        assertEquals(
+            ConstellationCounts(gps = 11, glonass = 7, galileo = 5, beidou = 6, other = 2),
+            all
+        )
+
+        // New epoch (>= 900 ms later) replaces GPS count
+        val updated = parser.ingest("\$GPGSV,2,1,08,03,32,200,30*70", nowMs = 2_200L)
+        assertEquals(
+            ConstellationCounts(gps = 8, glonass = 7, galileo = 5, beidou = 6, other = 2),
+            updated
+        )
+
+        // Stale entries (> 8_000 ms old) expire automatically
+        val afterExpiry = parser.ingest("\$GLGSV,1,1,03,65,40,120,25*61", nowMs = 12_000L)
+        assertEquals(ConstellationCounts(glonass = 3), afterExpiry)
     }
 
     @Test

@@ -8,6 +8,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.location.LocationManager
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -557,6 +558,46 @@ class MapViewModel @Inject constructor(
         val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
         val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
         return fine == PackageManager.PERMISSION_GRANTED || coarse == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasFineLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+
+    fun onAppResumed() {
+        if (hasLocationPermission() && _uiState.value.gnssStatus.constellationsOrEmpty().total == 0) {
+            restartLocationUpdates()
+        }
+    }
+
+    fun onGnssBannerTapped() {
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val gpsEnabled = runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)
+        val fine = hasFineLocationPermission()
+        when {
+            !fine -> _uiState.update {
+                it.copy(lastGpxMessage = "Для спутников нужно разрешение «Точное местоположение» в настройках приложения")
+            }
+            !gpsEnabled -> _uiState.update {
+                it.copy(lastGpxMessage = "Включите геолокацию (GPS) в настройках телефона")
+            }
+            else -> {
+                val counts = _uiState.value.gnssStatus.constellationsOrEmpty()
+                if (counts.total == 0) {
+                    restartLocationUpdates()
+                    _uiState.update {
+                        it.copy(
+                            lastGpxMessage = "Перезапущен поиск спутников (1 Гц). В помещении сигнал слабый — проверьте у окна или на улице"
+                        )
+                    }
+                } else {
+                    val summary = counts.formatShortRu().ifEmpty { "всего ${counts.total}" }
+                    _uiState.update {
+                        it.copy(lastGpxMessage = "Видимые спутники: $summary")
+                    }
+                }
+            }
+        }
     }
 
     fun restartLocationUpdates() {
