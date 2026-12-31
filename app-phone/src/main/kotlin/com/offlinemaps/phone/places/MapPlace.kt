@@ -108,13 +108,24 @@ object PlaceDetailsCodec {
         )
     }
 
-    fun normalizeWebsiteUrl(raw: String?, vkTag: String? = null): String? {
+    fun normalizeWebsiteUrl(
+        raw: String?,
+        vkTag: String? = null,
+        telegramTag: String? = null
+    ): String? {
         val candidate = raw?.trim()?.takeIf { it.isNotEmpty() }
             ?: vkTag?.trim()?.takeIf { it.isNotEmpty() }?.let { vk ->
                 when {
                     vk.startsWith("http://", ignoreCase = true) || vk.startsWith("https://", ignoreCase = true) -> vk
                     vk.contains("vk.com", ignoreCase = true) -> "https://$vk"
                     else -> "https://vk.com/${vk.removePrefix("@").removePrefix("/")}"
+                }
+            }
+            ?: telegramTag?.trim()?.takeIf { it.isNotEmpty() }?.let { tg ->
+                when {
+                    tg.startsWith("http://", ignoreCase = true) || tg.startsWith("https://", ignoreCase = true) -> tg
+                    tg.contains("t.me/", ignoreCase = true) -> "https://$tg"
+                    else -> "https://t.me/${tg.removePrefix("@").removePrefix("/")}"
                 }
             }
             ?: return null
@@ -156,7 +167,7 @@ object PlaceDetailsCodec {
         val clean = fileName.trim().replace(' ', '_')
         if (clean.isEmpty()) return null
         val encoded = URLEncoder.encode(clean, "UTF-8").replace("+", "%20")
-        return "https://commons.wikimedia.org/wiki/Special:FilePath/$encoded?width=640"
+        return "https://commons.wikimedia.org/wiki/Special:FilePath/$encoded?width=500"
     }
 
     private fun looksLikePhone(value: String): Boolean {

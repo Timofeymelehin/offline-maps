@@ -491,7 +491,10 @@ fun OfflineMapScreen(
                         val clickableWaypoints = if (latestState.previewRoute != null) {
                             latestState.waypoints + latestState.routeSpeedCameras
                         } else {
-                            latestState.waypoints.filter { it.category != "speed_camera" }
+                            latestState.waypoints.filter {
+                                it.category != "speed_camera" &&
+                                    !it.name.contains("камера скорости", ignoreCase = true)
+                            }
                         }
                         val tapped = TapPlaceResolver.resolveTap(
                             tapPoint = GeoPoint(latLng.latitude, latLng.longitude),
@@ -880,10 +883,27 @@ fun OfflineMapScreen(
                 ) {
                     Icon(Icons.Default.Straighten, contentDescription = "Линейка")
                 }
+                val isRecording = state.recordingState is RecordingState.Recording
                 FilledTonalIconButton(
-                    onClick = { viewModel.addSpeedCameraHere(mapCenterPoint(mapInstance)) }
+                    onClick = {
+                        if (isRecording) viewModel.stopRecording() else viewModel.startRecording()
+                    },
+                    colors = if (isRecording) {
+                        IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = Color(0xFFD32F2F),
+                            contentColor = Color.White
+                        )
+                    } else {
+                        IconButtonDefaults.filledTonalIconButtonColors()
+                    }
                 ) {
-                    Icon(Icons.Default.Speed, contentDescription = "+ Камера")
+                    Icon(
+                        imageVector = if (isRecording) Icons.Default.Stop else Icons.Default.FiberManualRecord,
+                        contentDescription = if (isRecording) "Стоп запись трека" else "Запись трека"
+                    )
+                }
+                FilledTonalIconButton(onClick = viewModel::addWaypointAtCurrentLocation) {
+                    Icon(Icons.Default.AddLocationAlt, contentDescription = "+ Точка")
                 }
                 FilledTonalIconButton(
                     onClick = {
@@ -955,16 +975,18 @@ fun OfflineMapScreen(
                     latitude = state.currentLocation?.point?.latitude ?: 55.75,
                     zoom = currentZoom
                 )
-                RecordingControlBar(
-                    recordingState = state.recordingState,
-                    powerProfileLabel = state.powerProfile.name,
-                    speedKmh = state.speedKmh,
-                    onStart = viewModel::startRecording,
-                    onTogglePause = viewModel::togglePauseRecording,
-                    onStop = viewModel::stopRecording,
-                    onAddWaypoint = viewModel::addWaypointAtCurrentLocation,
-                    onShareGpx = viewModel::shareActiveOrLatestTrackGpx
-                )
+                if (state.recordingState is RecordingState.Recording) {
+                    RecordingControlBar(
+                        recordingState = state.recordingState,
+                        powerProfileLabel = state.powerProfile.name,
+                        speedKmh = state.speedKmh,
+                        onStart = viewModel::startRecording,
+                        onTogglePause = viewModel::togglePauseRecording,
+                        onStop = viewModel::stopRecording,
+                        onAddWaypoint = viewModel::addWaypointAtCurrentLocation,
+                        onShareGpx = viewModel::shareActiveOrLatestTrackGpx
+                    )
+                }
             }
         }
     }
@@ -1214,6 +1236,14 @@ private fun SelectedPlaceCard(
                     .background(MaterialTheme.colorScheme.outlineVariant)
             )
 
+            if (isEnriching) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                )
+            }
+
             // Photo banner (shown only when a real image has loaded — offline cached in cacheDir/place_photos)
             photoBitmap?.let { bmp ->
                 Image(
@@ -1222,7 +1252,7 @@ private fun SelectedPlaceCard(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(156.dp)
+                        .height(168.dp)
                         .clip(RoundedCornerShape(14.dp))
                 )
             }
@@ -2184,12 +2214,17 @@ private fun categoryIcon(group: PlaceFilterGroup) = when (group) {
     PlaceFilterGroup.ALL -> Icons.Default.Place
 }
 
-private fun filterPoisForMap(places: List<MapPlace>, group: PlaceFilterGroup): List<MapPlace> =
-    when (group) {
-        PlaceFilterGroup.ALL -> places
-        PlaceFilterGroup.SAVED -> places.filter { it.isSavedWaypoint }
-        else -> places.filter { it.filterGroup == group }
+private fun filterPoisForMap(places: List<MapPlace>, group: PlaceFilterGroup): List<MapPlace> {
+    val nonCamera = places.filterNot {
+        it.categoryKey.equals("speed_camera", ignoreCase = true) ||
+            it.name.contains("камера скорости", ignoreCase = true)
     }
+    return when (group) {
+        PlaceFilterGroup.ALL -> nonCamera
+        PlaceFilterGroup.SAVED -> nonCamera.filter { it.isSavedWaypoint }
+        else -> nonCamera.filter { it.filterGroup == group }
+    }
+}
 
 private fun buildStyleBuilder(region: OfflineRegion?, isNightMap: Boolean = false): Style.Builder = when {
     isNightMap -> Style.Builder().fromUri(OPENFREEMAP_DARK_STYLE_URL)
@@ -2740,7 +2775,8 @@ private fun ensureOverlayLayers(style: Style, density: Float, isNightMap: Boolea
                 PropertyFactory.iconImage(PoiMarkerBitmaps.ICON_CAMERA),
                 PropertyFactory.iconSize(0.9f),
                 PropertyFactory.iconAllowOverlap(true),
-                PropertyFactory.iconIgnorePlacement(true)
+                PropertyFactory.iconIgnorePlacement(true),
+                PropertyFactory.visibility(Property.NONE)
             )
         )
     }
@@ -2873,7 +2909,9 @@ private fun updateGeoJsonSources(style: Style, state: MapUiState, currentZoom: D
     }
     style.getSourceAs<GeoJsonSource>(SOURCE_WAYPOINTS)?.let { src ->
         val regular = state.waypoints.filter {
-            !it.category.startsWith("traffic_") && it.category != "speed_camera"
+            !it.category.startsWith("traffic_") &&
+                it.category != "speed_camera" &&
+                !it.name.contains("камера скорости", ignoreCase = true)
         }
         val features = regular.map { wpt ->
             Feature.fromGeometry(Point.fromLngLat(wpt.point.longitude, wpt.point.latitude)).apply {

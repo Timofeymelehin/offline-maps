@@ -458,6 +458,8 @@ class PlacesAndOverpassTest {
     fun placeDetailsCodecNormalizesWebsiteVkAndPhotoUrls() {
         assertEquals("https://example.ru", PlaceDetailsCodec.normalizeWebsiteUrl("example.ru"))
         assertEquals("https://vk.com/berlogannov", PlaceDetailsCodec.normalizeWebsiteUrl(null, "berlogannov"))
+        assertEquals("https://t.me/my_cafe_nn", PlaceDetailsCodec.normalizeWebsiteUrl(null, null, "@my_cafe_nn"))
+        assertEquals("https://t.me/my_cafe_nn", PlaceDetailsCodec.normalizeWebsiteUrl(null, null, "t.me/my_cafe_nn"))
         assertEquals("example.ru/menu", PlaceDetailsCodec.formatWebsiteDisplay("https://www.example.ru/menu/"))
 
         assertEquals(
@@ -468,6 +470,7 @@ class PlacesAndOverpassTest {
         assertNotNull(commons)
         assertTrue(commons!!.startsWith("https://commons.wikimedia.org/wiki/Special:FilePath/"))
         assertTrue(commons.contains("Kremlin_NN.jpg"))
+        assertTrue(commons.endsWith("?width=500"))
 
         val encoded = PlaceDetailsCodec.encodeToSubtitle(
             PlaceDetails(
@@ -579,5 +582,131 @@ class PlacesAndOverpassTest {
         assertEquals("speed_camera", cameras[0].category)
         assertEquals("Камера (60 км/ч)", cameras[0].name)
         assertEquals(-777L, cameras[0].id)
+    }
+
+    @Test
+    fun wikidataExtractorHandlesWebsiteAndOptionalPhoto() {
+        val jsonWebsiteOnly = """
+            {
+              "entities": {
+                "Q55662627": {
+                  "claims": {
+                    "P856": [
+                      {
+                        "mainsnak": {
+                          "datavalue": { "value": "https://coffee-like.com/en/franshiza" }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val (siteOnly, photoOnly) = PlacePhotoResolver.extractWikidataWebsiteAndPhoto(jsonWebsiteOnly, "Q55662627")
+        assertEquals("https://coffee-like.com/en/franshiza", siteOnly)
+        assertEquals(null, photoOnly)
+
+        val jsonBoth = """
+            {
+              "entities": {
+                "Q12345": {
+                  "claims": {
+                    "P856": [{ "mainsnak": { "datavalue": { "value": "example.ru" } } }],
+                    "P18": [{ "mainsnak": { "datavalue": { "value": "Nizhny Kremlin.jpg" } } }]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val (site, photo) = PlacePhotoResolver.extractWikidataWebsiteAndPhoto(jsonBoth, "Q12345")
+        assertEquals("https://example.ru", site)
+        assertTrue(photo?.contains("Nizhny_Kremlin.jpg?width=500") == true)
+    }
+
+    @Test
+    fun commonsGeosearchExtractorReturnsThumbUrl() {
+        val json = """
+            {
+              "query": {
+                "pages": {
+                  "1234": {
+                    "title": "File:Pokrovskaya.jpg",
+                    "imageinfo": [
+                      {
+                        "thumburl": "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Pokrovskaya.jpg/500px-Pokrovskaya.jpg",
+                        "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Pokrovskaya.jpg"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        assertEquals(
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Pokrovskaya.jpg/500px-Pokrovskaya.jpg",
+            PlacePhotoResolver.extractCommonsGeosearchThumbnail(json)
+        )
+    }
+
+    @Test
+    fun findBestMatchInOsmJsonMatchesNameHintAndExtractsWikidataAndTelegram() {
+        val json = """
+            {
+              "elements": [
+                {
+                  "type": "node",
+                  "id": 1,
+                  "lat": 56.32200,
+                  "lon": 44.00050,
+                  "tags": {
+                    "name": "Камера скорости",
+                    "highway": "speed_camera"
+                  }
+                },
+                {
+                  "type": "node",
+                  "id": 2,
+                  "lat": 56.32205,
+                  "lon": 44.00055,
+                  "tags": {
+                    "name": "Соседнее кафе",
+                    "amenity": "cafe"
+                  }
+                },
+                {
+                  "type": "node",
+                  "id": 3,
+                  "lat": 56.32225,
+                  "lon": 44.00060,
+                  "tags": {
+                    "name": "Coffee Like",
+                    "amenity": "cafe",
+                    "contact:telegram": "@coffeelike_nn",
+                    "brand:wikidata": "Q55662627"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val match = OverpassPoiLoader.findBestMatchInOsmJson(
+            rawJson = json,
+            point = GeoPoint(56.32202, 44.00052),
+            nameHint = "Coffee Like"
+        )
+        assertNotNull(match)
+        assertEquals("Coffee Like", match!!.place.name)
+        assertEquals("Q55662627", match.wikidataId)
+        val details = PlaceDetailsCodec.decodeFromSubtitle(match.place.subtitle)
+        assertEquals("https://t.me/coffeelike_nn", details.website)
+
+        val fallbackMatch = OverpassPoiLoader.findBestMatchInOsmJson(
+            rawJson = json,
+            point = GeoPoint(56.32202, 44.00052),
+            nameHint = "Точка на карте"
+        )
+        assertNotNull(fallbackMatch)
+        assertEquals("Соседнее кафе", fallbackMatch!!.place.name)
     }
 }

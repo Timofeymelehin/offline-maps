@@ -178,6 +178,9 @@ class MapViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
+            placeIndex.purgeSpeedCameras()
+        }
+        viewModelScope.launch {
             locationProvider.getLastKnownLocation()?.let { cached ->
                 _uiState.update { it.copy(currentLocation = cached) }
             }
@@ -763,63 +766,121 @@ class MapViewModel @Inject constructor(
         _uiState.update { it.copy(selectedPlace = place, isEnrichingSelectedPlace = false) }
 
         val initialDetails = PlaceDetailsCodec.decodeFromSubtitle(place.subtitle)
-        val needsAddressEnrichment = !place.isSavedWaypoint && (
+        val needsEnrichment = !place.isSavedWaypoint && (
             initialDetails.address.isNullOrBlank() ||
+                initialDetails.website.isNullOrBlank() ||
+                initialDetails.photoUrl.isNullOrBlank() ||
                 place.name == "Точка на карте" ||
                 place.name.startsWith("Дом ")
             )
-        val needsPhotoEnrichment = !place.isSavedWaypoint && initialDetails.photoUrl.isNullOrBlank()
-        if (!needsAddressEnrichment && !needsPhotoEnrichment) return
+        if (!needsEnrichment) return
 
         enrichPlaceJob = viewModelScope.launch {
-            if (needsAddressEnrichment) {
-                _uiState.update { it.copy(isEnrichingSelectedPlace = true) }
-            }
+            _uiState.update { it.copy(isEnrichingSelectedPlace = true) }
             try {
+                var activeSelectionId = place.id
                 var merged = place
-                if (needsAddressEnrichment) {
+                var details = initialDetails
+                val isGenericName = { name: String ->
+                    name == "Точка на карте" || name.startsWith("Дом ")
+                }
+
+                // 1. Tiny exact OSM 0.6 lookup to recover website, VK/Telegram, hours, phone, image, wikidata.
+                var wikidataId: String? = null
+                if (details.website.isNullOrBlank() || details.photoUrl.isNullOrBlank() ||
+                    details.address.isNullOrBlank() || details.openingHours.isNullOrBlank() ||
+                    details.phone.isNullOrBlank() || isGenericName(merged.name)
+                ) {
+                    val exact = overpassPoiLoader.findExactPlaceNear(place.point, place.name)
+                    if (exact != null) {
+                        wikidataId = exact.wikidataId
+                        val exactDetails = PlaceDetailsCodec.decodeFromSubtitle(exact.place.subtitle)
+                        details = PlaceDetails(
+                            address = details.address ?: exactDetails.address,
+                            openingHours = details.openingHours ?: exactDetails.openingHours,
+                            phone = details.phone ?: exactDetails.phone,
+                            website = details.website ?: exactDetails.website,
+                            photoUrl = details.photoUrl ?: exactDetails.photoUrl,
+                            extra = details.extra ?: exactDetails.extra
+                        )
+                        val updatedSubtitle = PlaceDetailsCodec.encodeToSubtitle(details)
+                        val useExactIdentity = isGenericName(merged.name)
+                        merged = if (useExactIdentity) {
+                            exact.place.copy(point = place.point, subtitle = updatedSubtitle ?: exact.place.subtitle)
+                        } else {
+                            merged.copy(
+                                subtitle = updatedSubtitle ?: merged.subtitle,
+                                categoryLabelRu = if (merged.categoryLabelRu == "Место") exact.place.categoryLabelRu else merged.categoryLabelRu
+                            )
+                        }
+                        if (_uiState.value.selectedPlace?.id == activeSelectionId) {
+                            activeSelectionId = merged.id
+                            _uiState.update { it.copy(selectedPlace = merged) }
+                        }
+                    }
+                }
+
+                // 2. Wikidata P856 (official website) & P18 (photo) when OSM links wikidata / brand:wikidata.
+                if (wikidataId != null && (details.website.isNullOrBlank() || details.photoUrl.isNullOrBlank())) {
+                    val (wikiSite, wikiPhoto) = photoResolver.resolveWikidataWebsiteAndPhoto(wikidataId)
+                    if (!wikiSite.isNullOrBlank() || !wikiPhoto.isNullOrBlank()) {
+                        details = details.copy(
+                            website = details.website ?: wikiSite,
+                            photoUrl = details.photoUrl ?: wikiPhoto
+                        )
+                        val updatedSubtitle = PlaceDetailsCodec.encodeToSubtitle(details)
+                        merged = merged.copy(subtitle = updatedSubtitle ?: merged.subtitle)
+                        if (_uiState.value.selectedPlace?.id == activeSelectionId) {
+                            activeSelectionId = merged.id
+                            _uiState.update { it.copy(selectedPlace = merged) }
+                        }
+                    }
+                }
+
+                // 3. Nominatim reverse lookup if address is still missing or name is still generic.
+                if (details.address.isNullOrBlank() || isGenericName(merged.name)) {
                     val enriched = placeSearcher.reverseLookup(place.point)
                     if (enriched != null) {
                         val enrichedDetails = PlaceDetailsCodec.decodeFromSubtitle(enriched.subtitle)
-                        val mergedDetails = PlaceDetails(
-                            address = enrichedDetails.address ?: initialDetails.address,
-                            openingHours = initialDetails.openingHours ?: enrichedDetails.openingHours,
-                            phone = initialDetails.phone ?: enrichedDetails.phone,
-                            website = initialDetails.website ?: enrichedDetails.website,
-                            photoUrl = initialDetails.photoUrl ?: enrichedDetails.photoUrl,
-                            extra = initialDetails.extra ?: enrichedDetails.extra
+                        details = PlaceDetails(
+                            address = enrichedDetails.address ?: details.address,
+                            openingHours = details.openingHours ?: enrichedDetails.openingHours,
+                            phone = details.phone ?: enrichedDetails.phone,
+                            website = details.website ?: enrichedDetails.website,
+                            photoUrl = details.photoUrl ?: enrichedDetails.photoUrl,
+                            extra = details.extra ?: enrichedDetails.extra
                         )
-                        val mergedSubtitle = PlaceDetailsCodec.encodeToSubtitle(mergedDetails)
-                        merged = if (place.name != "Точка на карте" && !place.name.startsWith("Дом ")) {
-                            place.copy(
-                                subtitle = mergedSubtitle ?: place.subtitle,
-                                categoryLabelRu = if (place.categoryLabelRu == "Место") enriched.categoryLabelRu else place.categoryLabelRu
+                        val updatedSubtitle = PlaceDetailsCodec.encodeToSubtitle(details)
+                        merged = if (!isGenericName(merged.name)) {
+                            merged.copy(
+                                subtitle = updatedSubtitle ?: merged.subtitle,
+                                categoryLabelRu = if (merged.categoryLabelRu == "Место") enriched.categoryLabelRu else merged.categoryLabelRu
                             )
                         } else {
-                            enriched.copy(point = place.point, subtitle = mergedSubtitle ?: enriched.subtitle)
+                            enriched.copy(point = place.point, subtitle = updatedSubtitle ?: enriched.subtitle)
                         }
-                        if (_uiState.value.selectedPlace?.id == place.id) {
+                        if (_uiState.value.selectedPlace?.id == activeSelectionId) {
+                            activeSelectionId = merged.id
                             _uiState.update { it.copy(selectedPlace = merged) }
                         }
                     }
                 }
-                _uiState.update { it.copy(isEnrichingSelectedPlace = false) }
 
-                val currentDetails = PlaceDetailsCodec.decodeFromSubtitle(merged.subtitle)
-                if (currentDetails.photoUrl.isNullOrBlank()) {
-                    val resolvedPhoto = photoResolver.resolvePhotoUrl(merged, currentDetails)
+                // 4. Resolve photo via og:image -> Russian Wikipedia -> Commons Geosearch (500px).
+                if (details.photoUrl.isNullOrBlank()) {
+                    val resolvedPhoto = photoResolver.resolvePhotoUrl(merged, details)
                     if (!resolvedPhoto.isNullOrBlank()) {
-                        val updatedSubtitle = PlaceDetailsCodec.encodeToSubtitle(
-                            currentDetails.copy(photoUrl = resolvedPhoto)
-                        )
+                        details = details.copy(photoUrl = resolvedPhoto)
+                        val updatedSubtitle = PlaceDetailsCodec.encodeToSubtitle(details)
                         merged = merged.copy(subtitle = updatedSubtitle)
-                        if (_uiState.value.selectedPlace?.id == place.id) {
+                        if (_uiState.value.selectedPlace?.id == activeSelectionId) {
+                            activeSelectionId = merged.id
                             _uiState.update { it.copy(selectedPlace = merged) }
                         }
                     }
                 }
 
-                if (merged != place) {
+                if (merged != place && merged.categoryKey != "speed_camera") {
                     placeIndex.indexPlaces(
                         listOf(
                             CachedPlace(

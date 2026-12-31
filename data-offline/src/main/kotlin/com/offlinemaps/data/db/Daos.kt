@@ -162,6 +162,9 @@ interface CachedPlaceDao {
 
     @Query("DELETE FROM cached_places WHERE slot = :slot")
     suspend fun clearSlot(slot: String)
+
+    @Query("DELETE FROM cached_places WHERE categoryKey = 'speed_camera' OR LOWER(name) LIKE '%камера скорости%'")
+    suspend fun deleteSpeedCameras()
 }
 
 @Dao

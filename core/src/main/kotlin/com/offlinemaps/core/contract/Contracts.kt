@@ -173,6 +173,7 @@ interface OfflinePlaceIndexRepository {
     fun observeSlot(slot: SavedPlaceSlot): Flow<CachedPlace?>
     suspend fun getSlot(slot: SavedPlaceSlot): CachedPlace?
     suspend fun clearSlot(slot: SavedPlaceSlot)
+    suspend fun purgeSpeedCameras() = Unit
 }
 
 /**

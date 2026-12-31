@@ -9,6 +9,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
@@ -22,8 +26,10 @@ import javax.inject.Singleton
 /**
  * Resolves and caches place photographs (zero paid API keys):
  * 1. Explicit OSM `image` / `wikimedia_commons` URL already stored in [PlaceDetails.photoUrl].
- * 2. OpenGraph `og:image` / `twitter:image` meta tag from the place's own website.
- * 3. Russian Wikipedia REST summary thumbnail for named places/landmarks.
+ * 2. Wikidata `P856` (website) and `P18` (image) claims when `wikidata`/`brand:wikidata` is present.
+ * 3. OpenGraph `og:image` / `twitter:image` meta tag from the place's own website.
+ * 4. Russian Wikipedia REST summary thumbnail for named places/landmarks.
+ * 5. Wikimedia Commons Geosearch (nearby geotagged photo, 500px thumbnail).
  *
  * Downloaded bitmaps are stored in memory ([LruCache]) and on disk (`cacheDir/place_photos`)
  * so previously viewed photos continue showing 100% offline.
@@ -59,7 +65,33 @@ class PlacePhotoResolver @Inject constructor(
             if (shouldQueryWiki) {
                 fetchWikipediaThumbnail(name)?.let { return@withContext it }
             }
-            null
+
+            fetchCommonsGeosearchThumbnail(place.point.latitude, place.point.longitude)
+        }
+
+    suspend fun resolveWikidataWebsiteAndPhoto(wikidataId: String): Pair<String?, String?> =
+        withContext(Dispatchers.IO) {
+            val cleanId = wikidataId.trim()
+            if (!cleanId.matches(Regex("""Q\d+"""))) return@withContext null to null
+            var connection: HttpURLConnection? = null
+            try {
+                val endpoint = "https://www.wikidata.org/w/api.php?action=wbgetentities" +
+                    "&ids=$cleanId&props=claims&format=json"
+                connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 3_500
+                    readTimeout = 4_500
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    setRequestProperty("Accept", "application/json")
+                }
+                if (connection.responseCode !in 200..299) return@withContext null to null
+                val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                extractWikidataWebsiteAndPhoto(body, cleanId)
+            } catch (_: Throwable) {
+                null to null
+            } finally {
+                connection?.disconnect()
+            }
         }
 
     suspend fun loadBitmap(url: String): Bitmap? = withContext(Dispatchers.IO) {
@@ -93,7 +125,7 @@ class PlacePhotoResolver @Inject constructor(
                 instanceFollowRedirects = true
                 connectTimeout = 3_000
                 readTimeout = 4_000
-                setRequestProperty("User-Agent", "OfflineMapsAndroid/1.0")
+                setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "text/html,application/xhtml+xml")
             }
             if (connection.responseCode !in 200..299) return null
@@ -116,12 +148,35 @@ class PlacePhotoResolver @Inject constructor(
                 requestMethod = "GET"
                 connectTimeout = 3_000
                 readTimeout = 4_000
-                setRequestProperty("User-Agent", "OfflineMapsAndroid/1.0")
+                setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json")
             }
             if (connection.responseCode !in 200..299) return null
             val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             extractWikipediaThumbnail(body)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun fetchCommonsGeosearchThumbnail(lat: Double, lon: Double): String? {
+        var connection: HttpURLConnection? = null
+        return try {
+            val endpoint = "https://commons.wikimedia.org/w/api.php?action=query" +
+                "&generator=geosearch&ggsprimary=all&ggsnamespace=6&ggsradius=150" +
+                "&ggscoord=$lat|$lon&ggslimit=3&prop=imageinfo&iiprop=url&iiurlwidth=500&format=json"
+            connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 3_500
+                readTimeout = 5_000
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Accept", "application/json")
+            }
+            if (connection.responseCode !in 200..299) return null
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            extractCommonsGeosearchThumbnail(body)
         } catch (_: Throwable) {
             null
         } finally {
@@ -137,7 +192,7 @@ class PlacePhotoResolver @Inject constructor(
                 instanceFollowRedirects = true
                 connectTimeout = 4_000
                 readTimeout = 6_000
-                setRequestProperty("User-Agent", "OfflineMapsAndroid/1.0")
+                setRequestProperty("User-Agent", USER_AGENT)
             }
             if (connection.responseCode !in 200..299) return null
             val contentLength = connection.contentLength
@@ -208,6 +263,7 @@ class PlacePhotoResolver @Inject constructor(
     )
 
     companion object {
+        private const val USER_AGENT = "OfflineMapsAndroid/1.0 (https://github.com/Timofeymelehin/offline-maps)"
         private const val MAX_HTML_PREVIEW_BYTES = 32 * 1024
         private const val MAX_IMAGE_BYTES = 3 * 1024 * 1024
         private val json = Json { ignoreUnknownKeys = true }
@@ -215,6 +271,52 @@ class PlacePhotoResolver @Inject constructor(
         private val META_TAG_REGEX = Regex("""<meta\s+[^>]*>""", RegexOption.IGNORE_CASE)
         private val PROP_OR_NAME_REGEX = Regex("""(?:property|name)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         private val CONTENT_REGEX = Regex("""content\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+
+        fun extractWikidataWebsiteAndPhoto(rawJson: String, wikidataId: String): Pair<String?, String?> {
+            val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull()
+                ?: return null to null
+            val claims = (root["entities"] as? JsonObject)
+                ?.get(wikidataId)?.let { it as? JsonObject }
+                ?.get("claims")?.let { it as? JsonObject }
+                ?: return null to null
+
+            val website = firstStringClaimValue(claims, "P856")?.let {
+                PlaceDetailsCodec.normalizeWebsiteUrl(it)
+            }
+            val photoUrl = firstStringClaimValue(claims, "P18")?.let { fileName ->
+                PlaceDetailsCodec.resolveOsmImageUrl(null, "File:$fileName")
+            }
+            return website to photoUrl
+        }
+
+        private fun firstStringClaimValue(claims: JsonObject, prop: String): String? {
+            val arr = claims[prop] as? JsonArray ?: return null
+            val first = arr.firstOrNull() as? JsonObject ?: return null
+            val mainsnak = first["mainsnak"] as? JsonObject ?: return null
+            val datavalue = mainsnak["datavalue"] as? JsonObject ?: return null
+            return datavalue["value"]?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotEmpty() }
+        }
+
+        fun extractCommonsGeosearchThumbnail(rawJson: String): String? {
+            val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull()
+                ?: return null
+            val pages = (root["query"] as? JsonObject)
+                ?.get("pages") as? JsonObject
+                ?: return null
+
+            for ((_, pageEl) in pages) {
+                val page = pageEl as? JsonObject ?: continue
+                val infoArr = page["imageinfo"] as? JsonArray ?: continue
+                val info = infoArr.firstOrNull() as? JsonObject ?: continue
+                val thumbUrl = info["thumburl"]?.jsonPrimitive?.content?.trim()
+                    ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                if (thumbUrl != null) return thumbUrl
+                val fallbackUrl = info["url"]?.jsonPrimitive?.content?.trim()
+                    ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                if (fallbackUrl != null) return fallbackUrl
+            }
+            return null
+        }
 
         fun extractOgImageUrl(html: String, baseUrl: String): String? {
             var twitterFallback: String? = null

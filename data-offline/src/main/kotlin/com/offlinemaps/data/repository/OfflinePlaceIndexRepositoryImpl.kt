@@ -24,10 +24,11 @@ class OfflinePlaceIndexRepositoryImpl @Inject constructor(
 ) : OfflinePlaceIndexRepository {
 
     override suspend fun indexPlaces(places: List<CachedPlace>) = withContext(Dispatchers.IO) {
-        if (places.isEmpty()) return@withContext
+        val filtered = places.filterNot { isSpeedCamera(it.categoryKey, it.name) }
+        if (filtered.isEmpty()) return@withContext
         val now = System.currentTimeMillis()
         placeDao.upsertAll(
-            places.map {
+            filtered.map {
                 CachedPlaceEntity(
                     id = it.id,
                     name = it.name,
@@ -56,7 +57,9 @@ class OfflinePlaceIndexRepositoryImpl @Inject constructor(
             minLon = bounds.minLon,
             maxLon = bounds.maxLon,
             limit = limit
-        ).map { list -> list.map { it.toDomain() } }
+        ).map { list ->
+            list.filterNot { isSpeedCamera(it.categoryKey, it.name) }.map { it.toDomain() }
+        }
 
     override suspend fun getPlacesInBounds(bounds: BoundingBox, limit: Int): List<CachedPlace> =
         withContext(Dispatchers.IO) {
@@ -66,7 +69,7 @@ class OfflinePlaceIndexRepositoryImpl @Inject constructor(
                 minLon = bounds.minLon,
                 maxLon = bounds.maxLon,
                 limit = limit
-            ).map { it.toDomain() }
+            ).filterNot { isSpeedCamera(it.categoryKey, it.name) }.map { it.toDomain() }
         }
 
     override fun observeSearchHistory(): Flow<List<SearchHistoryEntry>> =
@@ -113,6 +116,14 @@ class OfflinePlaceIndexRepositoryImpl @Inject constructor(
     override suspend fun clearSlot(slot: SavedPlaceSlot) = withContext(Dispatchers.IO) {
         placeDao.clearSlot(slot.name)
     }
+
+    override suspend fun purgeSpeedCameras() = withContext(Dispatchers.IO) {
+        placeDao.deleteSpeedCameras()
+    }
+
+    private fun isSpeedCamera(categoryKey: String, name: String): Boolean =
+        categoryKey.equals("speed_camera", ignoreCase = true) ||
+            name.contains("камера скорости", ignoreCase = true)
 
     private fun CachedPlaceEntity.toDomain(): CachedPlace = CachedPlace(
         id = id,

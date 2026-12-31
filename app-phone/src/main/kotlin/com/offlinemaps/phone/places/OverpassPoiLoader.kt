@@ -1,5 +1,6 @@
 package com.offlinemaps.phone.places
 
+import com.offlinemaps.core.geo.GeoMath
 import com.offlinemaps.core.model.BoundingBox
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.data.repository.LocalRoadGraphStore
@@ -13,6 +14,11 @@ import java.net.URLEncoder
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.min
+
+data class OsmExactMatch(
+    val place: MapPlace,
+    val wikidataId: String? = null
+)
 
 /**
  * Multi-source OpenStreetMap POI loader.
@@ -41,6 +47,40 @@ class OverpassPoiLoader @Inject constructor(
     }
 
     /**
+     * Looks up the exact OSM node/way near [point] using a tiny bbox on OSM 0.6 Map API
+     * so tapped vector-tile POIs immediately recover website, VK/Telegram, hours, phone,
+     * image, and wikidata/brand:wikidata tags.
+     */
+    suspend fun findExactPlaceNear(
+        point: GeoPoint,
+        nameHint: String?
+    ): OsmExactMatch? = withContext(Dispatchers.IO) {
+        val minLat = point.latitude - EXACT_LOOKUP_LAT_HALF_SPAN
+        val maxLat = point.latitude + EXACT_LOOKUP_LAT_HALF_SPAN
+        val minLon = point.longitude - EXACT_LOOKUP_LON_HALF_SPAN
+        val maxLon = point.longitude + EXACT_LOOKUP_LON_HALF_SPAN
+        val url = "https://api.openstreetmap.org/api/0.6/map.json?" +
+            "bbox=$minLon,$minLat,$maxLon,$maxLat"
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4_000
+                readTimeout = 6_000
+                setRequestProperty("User-Agent", OSM_USER_AGENT)
+                setRequestProperty("Accept", "application/json")
+            }
+            if (connection.responseCode !in 200..299) return@withContext null
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            findBestMatchInOsmJson(body, point, nameHint)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    /**
      * Explicitly downloads roads from OSM 0.6 around [bounds] into the persistent offline
      * A* routing graph. Returns the number of newly added road segments.
      */
@@ -54,7 +94,7 @@ class OverpassPoiLoader @Inject constructor(
                 requestMethod = "GET"
                 connectTimeout = 5_500
                 readTimeout = 10_000
-                setRequestProperty("User-Agent", "OfflineMapsAndroid/1.0")
+                setRequestProperty("User-Agent", OSM_USER_AGENT)
                 setRequestProperty("Accept", "application/json")
             }
             if (connection.responseCode !in 200..299) return@withContext 0
@@ -79,7 +119,7 @@ class OverpassPoiLoader @Inject constructor(
                 requestMethod = "GET"
                 connectTimeout = 5_000
                 readTimeout = 9_000
-                setRequestProperty("User-Agent", "OfflineMapsAndroid/1.0")
+                setRequestProperty("User-Agent", OSM_USER_AGENT)
                 setRequestProperty("Accept", "application/json")
             }
             if (connection.responseCode !in 200..299) return emptyList()
@@ -151,6 +191,9 @@ class OverpassPoiLoader @Inject constructor(
     )
 
     companion object {
+        private const val OSM_USER_AGENT = "OfflineMapsAndroid/1.0 (https://github.com/Timofeymelehin/offline-maps)"
+        private const val EXACT_LOOKUP_LAT_HALF_SPAN = 0.0007
+        private const val EXACT_LOOKUP_LON_HALF_SPAN = 0.0011
         private const val MAX_OSM_LAT_SPAN = 0.0085
         private const val MAX_OSM_LON_SPAN = 0.013
         private const val MAX_OVERPASS_LAT_SPAN = 0.03
@@ -189,6 +232,82 @@ class OverpassPoiLoader @Inject constructor(
         }
 
         /**
+         * Finds the best matching OSM node/way near [point] (prioritizing [nameHint] match within
+         * 65 m, else nearest named POI within 45 m) and extracts its `wikidata` or `brand:wikidata`.
+         */
+        fun findBestMatchInOsmJson(
+            rawJson: String,
+            point: GeoPoint,
+            nameHint: String?
+        ): OsmExactMatch? {
+            val dto = runCatching {
+                json.decodeFromString<OsmResponseDto>(rawJson)
+            }.getOrNull() ?: return null
+
+            val nodeCoords = HashMap<Long, GeoPoint>(dto.elements.size)
+            for (el in dto.elements) {
+                if (el.type == "node" && el.lat != null && el.lon != null) {
+                    nodeCoords[el.id] = GeoPoint(el.lat, el.lon)
+                }
+            }
+
+            val hintLower = nameHint?.trim()?.lowercase()?.takeIf {
+                it.length >= 2 && it != "точка на карте" && !it.startsWith("дом ")
+            }
+
+            data class Candidate(
+                val place: MapPlace,
+                val wikidataId: String?,
+                val distance: Double,
+                val nameScore: Int
+            )
+
+            val candidates = mutableListOf<Candidate>()
+            for (el in dto.elements) {
+                if (el.type != "node" && el.type != "way") continue
+                val tags = el.tags
+                if (tags.isEmpty()) continue
+                if (tags["highway"] == "speed_camera") continue
+
+                val hasPoiTag = !tags["shop"].isNullOrBlank() ||
+                    !tags["amenity"].isNullOrBlank() ||
+                    !tags["tourism"].isNullOrBlank() ||
+                    !tags["leisure"].isNullOrBlank() ||
+                    !tags["healthcare"].isNullOrBlank() ||
+                    !tags["craft"].isNullOrBlank() ||
+                    !tags["office"].isNullOrBlank() ||
+                    !tags["historic"].isNullOrBlank()
+                if (!hasPoiTag) continue
+
+                val elPoint = when (el.type) {
+                    "node" -> if (el.lat != null && el.lon != null) GeoPoint(el.lat, el.lon) else null
+                    else -> computeWayCentroid(el.nodes, nodeCoords)
+                } ?: continue
+
+                val dist = GeoMath.distanceMeters(point, elPoint)
+                if (dist > 65.0) continue
+
+                val place = elementTagsToMapPlace(el.type, el.id, elPoint, tags) ?: continue
+                if (place.categoryKey == "speed_camera") continue
+                val placeNameLower = place.name.lowercase()
+                val nameScore = when {
+                    hintLower != null && placeNameLower == hintLower -> 0
+                    hintLower != null && (placeNameLower.contains(hintLower) || hintLower.contains(placeNameLower)) -> 1
+                    dist <= 45.0 -> 2
+                    else -> continue
+                }
+                val wikidataId = tags["wikidata"]?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: tags["brand:wikidata"]?.trim()?.takeIf { it.isNotEmpty() }
+                candidates.add(Candidate(place, wikidataId, dist, nameScore))
+            }
+
+            val best = candidates
+                .sortedWith(compareBy<Candidate> { it.nameScore }.thenBy { it.distance })
+                .firstOrNull() ?: return null
+            return OsmExactMatch(place = best.place, wikidataId = best.wikidataId)
+        }
+
+        /**
          * Parses official OSM 0.6 `/api/0.6/map.json` response, indexing nodes to compute
          * centroids for named `way` POIs and prioritizing shops, cafes, pharmacies, and banks.
          */
@@ -209,6 +328,7 @@ class OverpassPoiLoader @Inject constructor(
                 if (el.type != "node" && el.type != "way") continue
                 val tags = el.tags
                 if (tags.isEmpty()) continue
+                if (tags["highway"] == "speed_camera") continue
 
                 val hasPoiTag = !tags["shop"].isNullOrBlank() ||
                     !tags["amenity"].isNullOrBlank() ||
@@ -225,6 +345,7 @@ class OverpassPoiLoader @Inject constructor(
                 } ?: continue
 
                 val place = elementTagsToMapPlace(el.type, el.id, point, tags) ?: continue
+                if (place.categoryKey == "speed_camera") continue
                 results.add(priorityScore(place) to place)
             }
 
@@ -326,7 +447,8 @@ class OverpassPoiLoader @Inject constructor(
             val phone = (tags["phone"] ?: tags["contact:phone"])?.trim()?.takeIf { it.isNotEmpty() }
             val website = PlaceDetailsCodec.normalizeWebsiteUrl(
                 raw = tags["website"] ?: tags["contact:website"] ?: tags["url"],
-                vkTag = tags["contact:vk"]
+                vkTag = tags["contact:vk"],
+                telegramTag = tags["contact:telegram"]
             )
             val photoUrl = PlaceDetailsCodec.resolveOsmImageUrl(
                 imageTag = tags["image"],
