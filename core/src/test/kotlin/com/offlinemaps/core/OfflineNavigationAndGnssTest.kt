@@ -7,6 +7,7 @@ import com.offlinemaps.core.geo.TrackDeltaEncoder
 import com.offlinemaps.core.gpx.GpxCodec
 import com.offlinemaps.core.model.ConstellationCounts
 import com.offlinemaps.core.model.GeoPoint
+import com.offlinemaps.core.model.GnssStatusInfo
 import com.offlinemaps.core.model.LocationFix
 import com.offlinemaps.core.model.Track
 import com.offlinemaps.core.model.TrackPoint
@@ -38,6 +39,16 @@ class OfflineNavigationAndGnssTest {
         val mixed = ConstellationCounts(gps = 5, glonass = 4, galileo = 2, beidou = 3)
         assertEquals(14, mixed.total)
         assertEquals("GPS 5 • ГЛОНАСС 4 • Gal 2 • BDS 3", mixed.formatShortRu())
+    }
+
+    @Test
+    fun gnssStatusInfoExposesConstellationsForAllStates() {
+        val counts = ConstellationCounts(gps = 6, glonass = 5, galileo = 3, beidou = 4, other = 1)
+        assertEquals(ConstellationCounts(), GnssStatusInfo.Disabled.constellationsOrEmpty())
+        assertEquals(counts, GnssStatusInfo.ColdStart(elapsedMs = 1000L, satellitesVisible = 19, constellations = counts).constellationsOrEmpty())
+        assertEquals(counts, GnssStatusInfo.Acquiring(satellitesVisible = 19, satellitesUsed = 8, constellations = counts).constellationsOrEmpty())
+        assertEquals(counts, GnssStatusInfo.Locked(satellitesVisible = 19, satellitesUsed = 12, accuracyMeters = 4.5f, constellations = counts).constellationsOrEmpty())
+        assertEquals(counts, GnssStatusInfo.SignalLost(lastFixTimestampMs = 1000L, satellitesVisible = 2, constellations = counts).constellationsOrEmpty())
     }
 
     @Test

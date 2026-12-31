@@ -84,8 +84,17 @@ sealed interface GnssStatusInfo {
     @Serializable
     data class SignalLost(
         val lastFixTimestampMs: Long?,
-        val satellitesVisible: Int = 0
+        val satellitesVisible: Int = 0,
+        val constellations: ConstellationCounts = ConstellationCounts()
     ) : GnssStatusInfo
+
+    fun constellationsOrEmpty(): ConstellationCounts = when (this) {
+        is Disabled -> ConstellationCounts()
+        is ColdStart -> constellations
+        is Acquiring -> constellations
+        is Locked -> constellations
+        is SignalLost -> constellations
+    }
 }
 
 /**

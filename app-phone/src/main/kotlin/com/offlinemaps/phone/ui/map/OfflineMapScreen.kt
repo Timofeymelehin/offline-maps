@@ -83,7 +83,6 @@ import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
-import androidx.compose.material.icons.filled.Watch
 import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -161,7 +160,6 @@ import com.offlinemaps.core.model.RoutingProfile
 import com.offlinemaps.core.model.SavedPlaceSlot
 import com.offlinemaps.core.model.SearchHistoryEntry
 import com.offlinemaps.core.model.TileFormat
-import com.offlinemaps.core.sync.SyncConnectionState
 import com.offlinemaps.phone.map.HeadingConeBuilder
 import com.offlinemaps.phone.map.MapLayerStyle
 import com.offlinemaps.phone.map.MapLibreAreaDownloader
@@ -645,7 +643,6 @@ fun OfflineMapScreen(
                 status = state.gnssStatus,
                 isStale = state.currentLocation?.isStale == true,
                 accuracyMeters = state.currentLocation?.accuracyMeters,
-                wearSyncState = state.wearSyncState,
                 regionName = state.activeRegion?.name ?: "OpenFreeMap (онлайн / кэш)"
             )
 
@@ -2271,7 +2268,6 @@ private fun GnssStatusBanner(
     status: GnssStatusInfo,
     isStale: Boolean,
     accuracyMeters: Float?,
-    wearSyncState: SyncConnectionState,
     regionName: String
 ) {
     val (icon, label, tint) = when (status) {
@@ -2297,6 +2293,7 @@ private fun GnssStatusBanner(
             Color(0xFFFF7043)
         )
     }
+    val counts = status.constellationsOrEmpty()
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -2308,49 +2305,76 @@ private fun GnssStatusBanner(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Column {
                     Text(
                         text = if (isStale) "$label • устар." else label,
-                        style = MaterialTheme.typography.labelLarge
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    val constText = when (status) {
-                        is GnssStatusInfo.ColdStart -> status.constellations.formatShortRu()
-                        is GnssStatusInfo.Acquiring -> status.constellations.formatShortRu()
-                        is GnssStatusInfo.Locked -> status.constellations.formatShortRu()
-                        else -> ""
-                    }
-                    if (constText.isNotEmpty()) {
-                        Text(
-                            text = constText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
                     Text(
                         text = regionName,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Default.Watch,
-                    contentDescription = "Wear OS",
-                    tint = if (wearSyncState == SyncConnectionState.CONNECTED_BLUETOOTH) {
-                        Color(0xFF66BB6A)
-                    } else {
-                        Color.Gray
-                    },
-                    modifier = Modifier.size(18.dp)
-                )
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    SatelliteBadge("GPS", counts.gps, Color(0xFF1976D2))
+                    SatelliteBadge("ГЛО", counts.glonass, Color(0xFF2E7D32))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    SatelliteBadge("Gal", counts.galileo, Color(0xFFF57C00))
+                    SatelliteBadge("BDS", counts.beidou, Color(0xFF7B1FA2))
+                    if (counts.other > 0) {
+                        SatelliteBadge("Др", counts.other, Color(0xFF607D8B))
+                    }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun SatelliteBadge(
+    label: String,
+    count: Int,
+    activeColor: Color
+) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (count > 0) {
+            activeColor.copy(alpha = 0.16f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+        }
+    ) {
+        Text(
+            text = "$label $count",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (count > 0) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (count > 0) {
+                activeColor
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+            },
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+        )
     }
 }
 

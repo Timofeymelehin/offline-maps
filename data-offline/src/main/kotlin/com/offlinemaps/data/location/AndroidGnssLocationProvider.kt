@@ -179,6 +179,19 @@ class AndroidGnssLocationProvider @Inject constructor(
                     } else {
                         GnssStatusInfo.ColdStart(elapsed, visible, counts)
                     }
+                } else {
+                    when (val current = _gnssStatus.value) {
+                        is GnssStatusInfo.Locked -> _gnssStatus.value = current.copy(
+                            satellitesVisible = visible,
+                            satellitesUsed = used,
+                            constellations = counts
+                        )
+                        is GnssStatusInfo.SignalLost -> _gnssStatus.value = current.copy(
+                            satellitesVisible = visible,
+                            constellations = counts
+                        )
+                        else -> Unit
+                    }
                 }
             }
         }
@@ -255,7 +268,8 @@ class AndroidGnssLocationProvider @Inject constructor(
                     if (elapsed > COLD_START_TIMEOUT_MS) {
                         _gnssStatus.value = GnssStatusInfo.SignalLost(
                             lastFixTimestampMs = null,
-                            satellitesVisible = satellitesVisible
+                            satellitesVisible = satellitesVisible,
+                            constellations = lastConstellations
                         )
                     } else {
                         _gnssStatus.value = if (satellitesVisible >= 4) {
@@ -268,7 +282,8 @@ class AndroidGnssLocationProvider @Inject constructor(
                     filter.reset()
                     _gnssStatus.value = GnssStatusInfo.SignalLost(
                         lastFixTimestampMs = lastFix,
-                        satellitesVisible = satellitesVisible
+                        satellitesVisible = satellitesVisible,
+                        constellations = lastConstellations
                     )
                 }
             }
