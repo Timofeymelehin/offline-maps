@@ -3,8 +3,11 @@ package com.offlinemaps.phone
 import com.offlinemaps.core.model.GeoPoint
 import com.offlinemaps.core.model.Waypoint
 import com.offlinemaps.phone.places.MapPlace
+import com.offlinemaps.phone.places.NominatimPlaceSearcher
 import com.offlinemaps.phone.places.OverpassPoiLoader
 import com.offlinemaps.phone.places.PlaceCategoryMapper
+import com.offlinemaps.phone.places.PlaceDetails
+import com.offlinemaps.phone.places.PlaceDetailsCodec
 import com.offlinemaps.phone.places.PlaceExtractor
 import com.offlinemaps.phone.places.PlaceFilterGroup
 import com.offlinemaps.phone.places.TapPlaceResolver
@@ -202,5 +205,132 @@ class PlacesAndOverpassTest {
             renderedFeatures = listOf(tileFeature)
         )
         assertEquals("Пятёрочка", resolvedTile.name)
+    }
+
+    @Test
+    fun osmMapApiParserHandlesNodesAndWayCentroidsWithRichTags() {
+        val sampleOsmJson = """
+            {
+              "elements": [
+                { "type": "node", "id": 1, "lat": 56.3200, "lon": 44.0000 },
+                { "type": "node", "id": 2, "lat": 56.3200, "lon": 44.0020 },
+                { "type": "node", "id": 3, "lat": 56.3220, "lon": 44.0020 },
+                { "type": "node", "id": 4, "lat": 56.3220, "lon": 44.0000 },
+                {
+                  "type": "node",
+                  "id": 10,
+                  "lat": 56.3210,
+                  "lon": 44.0010,
+                  "tags": {
+                    "name": "Coffee Like",
+                    "amenity": "cafe",
+                    "opening_hours": "Mo-Su 08:00-22:00",
+                    "phone": "+7 831 200-00-01",
+                    "website": "https://coffee-like.com",
+                    "cuisine": "coffee_shop",
+                    "payment:credit_cards": "yes"
+                  }
+                },
+                {
+                  "type": "way",
+                  "id": 20,
+                  "nodes": [1, 2, 3, 4],
+                  "tags": {
+                    "name": "ТЦ Небо",
+                    "shop": "mall",
+                    "addr:street": "Большая Покровская улица",
+                    "addr:housenumber": "82",
+                    "opening_hours": "Mo-Su 10:00-22:00"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val places = OverpassPoiLoader.parseOsmMapJson(sampleOsmJson)
+        assertEquals(2, places.size)
+
+        val cafe = places.first { it.name == "Coffee Like" }
+        assertEquals(PlaceFilterGroup.FOOD, cafe.filterGroup)
+        val cafeDetails = PlaceDetailsCodec.decodeFromSubtitle(cafe.subtitle)
+        assertEquals("Ежедневно 08:00-22:00", cafeDetails.openingHours)
+        assertEquals("+7 831 200-00-01", cafeDetails.phone)
+        assertEquals("https://coffee-like.com", cafeDetails.website)
+        assertTrue(cafeDetails.extra?.contains("Оплата картой") == true)
+
+        val mall = places.first { it.name == "ТЦ Небо" }
+        assertEquals(PlaceFilterGroup.SHOP, mall.filterGroup)
+        assertEquals(56.3210, mall.point.latitude, 0.0001)
+        assertEquals(44.0010, mall.point.longitude, 0.0001)
+        val mallDetails = PlaceDetailsCodec.decodeFromSubtitle(mall.subtitle)
+        assertEquals("Большая Покровская улица, 82", mallDetails.address)
+    }
+
+    @Test
+    fun nominatimReverseParserExtractsRussianAddressAndExtras() {
+        val sampleReverse = """
+            {
+              "place_id": 198496628,
+              "osm_type": "node",
+              "osm_id": 12958904730,
+              "lat": "56.3212441",
+              "lon": "44.0007911",
+              "category": "shop",
+              "type": "clothes",
+              "name": "Called a garment",
+              "address": {
+                "house_number": "20Б",
+                "road": "Большая Покровская улица",
+                "city": "Нижний Новгород"
+              },
+              "extratags": {
+                "opening_hours": "Mo-Su 10:00-21:00",
+                "phone": "+7 831 111-22-33",
+                "website": "https://example.ru"
+              },
+              "namedetails": {
+                "name:ru": "Одежда"
+              }
+            }
+        """.trimIndent()
+
+        val place = NominatimPlaceSearcher.parseNominatimReverseJson(
+            rawJson = sampleReverse,
+            fallbackPoint = GeoPoint(56.3212, 44.0008)
+        )
+        assertNotNull(place)
+        assertEquals("Одежда", place!!.name)
+        assertEquals(PlaceFilterGroup.SHOP, place.filterGroup)
+        val details = PlaceDetailsCodec.decodeFromSubtitle(place.subtitle)
+        assertEquals("Большая Покровская улица, 20Б, Нижний Новгород", details.address)
+        assertEquals("Ежедневно 10:00-21:00", details.openingHours)
+        assertEquals("+7 831 111-22-33", details.phone)
+        assertEquals("https://example.ru", details.website)
+    }
+
+    @Test
+    fun placeDetailsCodecSupportsRoundTripAndLegacySubtitles() {
+        val encoded = PlaceDetailsCodec.encodeToSubtitle(
+            PlaceDetails(
+                address = "ул. Минина, 10",
+                openingHours = "Круглосуточно",
+                phone = "+7 831 000-00-00",
+                website = "https://site.ru",
+                extra = "Оплата картой"
+            )
+        )
+        val decoded = PlaceDetailsCodec.decodeFromSubtitle(encoded)
+        assertEquals("ул. Минина, 10", decoded.address)
+        assertEquals("Круглосуточно", decoded.openingHours)
+        assertEquals("+7 831 000-00-00", decoded.phone)
+        assertEquals("https://site.ru", decoded.website)
+        assertEquals("Оплата картой", decoded.extra)
+
+        val legacy = PlaceDetailsCodec.decodeFromSubtitle(
+            "Большая Покровская, 12 • Круглосуточно • +7 831 555-01-01"
+        )
+        assertEquals("Большая Покровская, 12", legacy.address)
+        assertEquals("Круглосуточно", legacy.openingHours)
+        assertEquals("+7 831 555-01-01", legacy.phone)
     }
 }

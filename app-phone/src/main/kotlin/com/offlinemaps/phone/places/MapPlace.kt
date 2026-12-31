@@ -31,6 +31,94 @@ data class MapPlace(
     val waypointId: Long? = null
 )
 
+data class PlaceDetails(
+    val address: String? = null,
+    val openingHours: String? = null,
+    val phone: String? = null,
+    val website: String? = null,
+    val extra: String? = null
+)
+
+/**
+ * Encodes and decodes rich POI metadata (address, hours, phone, website, extra) into the existing
+ * Room `CachedPlaceEntity.subtitle` column without altering the v3 database schema.
+ */
+object PlaceDetailsCodec {
+    private const val PREFIX_ADDRESS = "Адрес: "
+    private const val PREFIX_HOURS = "Часы: "
+    private const val PREFIX_PHONE = "Тел: "
+    private const val PREFIX_WEBSITE = "Сайт: "
+    private const val PREFIX_EXTRA = "Инфо: "
+    private const val SEP = " • "
+
+    fun encodeToSubtitle(details: PlaceDetails): String? {
+        val parts = mutableListOf<String>()
+        details.address?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add("$PREFIX_ADDRESS$it") }
+        details.openingHours?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add("$PREFIX_HOURS$it") }
+        details.phone?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add("$PREFIX_PHONE$it") }
+        details.website?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add("$PREFIX_WEBSITE$it") }
+        details.extra?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add("$PREFIX_EXTRA$it") }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(SEP)
+    }
+
+    fun decodeFromSubtitle(subtitle: String?): PlaceDetails {
+        if (subtitle.isNullOrBlank()) return PlaceDetails()
+        var address: String? = null
+        var hours: String? = null
+        var phone: String? = null
+        var website: String? = null
+        val extras = mutableListOf<String>()
+
+        for (rawPart in subtitle.split(SEP)) {
+            val part = rawPart.trim()
+            if (part.isEmpty()) continue
+            when {
+                part.startsWith(PREFIX_ADDRESS) -> address = part.removePrefix(PREFIX_ADDRESS).trim()
+                part.startsWith(PREFIX_HOURS) -> hours = part.removePrefix(PREFIX_HOURS).trim()
+                part.startsWith(PREFIX_PHONE) -> phone = part.removePrefix(PREFIX_PHONE).trim()
+                part.startsWith(PREFIX_WEBSITE) -> website = part.removePrefix(PREFIX_WEBSITE).trim()
+                part.startsWith(PREFIX_EXTRA) -> extras.add(part.removePrefix(PREFIX_EXTRA).trim())
+                part.startsWith("http://", ignoreCase = true) || part.startsWith("https://", ignoreCase = true) -> {
+                    if (website == null) website = part else extras.add(part)
+                }
+                looksLikePhone(part) -> {
+                    if (phone == null) phone = part else extras.add(part)
+                }
+                looksLikeHours(part) -> {
+                    if (hours == null) hours = part else extras.add(part)
+                }
+                else -> {
+                    if (address == null) address = part else extras.add(part)
+                }
+            }
+        }
+        return PlaceDetails(
+            address = address,
+            openingHours = hours,
+            phone = phone,
+            website = website,
+            extra = extras.takeIf { it.isNotEmpty() }?.joinToString(SEP)
+        )
+    }
+
+    private fun looksLikePhone(value: String): Boolean {
+        if (value.startsWith("+") || value.startsWith("8 ") || value.startsWith("8(") || value.startsWith("8-")) {
+            val digits = value.count { it.isDigit() }
+            return digits >= 7
+        }
+        return false
+    }
+
+    private fun looksLikeHours(value: String): Boolean {
+        val lower = value.lowercase()
+        if (lower.contains("круглосуточно") || lower.contains("ежедневно") || lower.contains("24/7")) return true
+        if (lower.contains("пн") || lower.contains("вт") || lower.contains("ср") || lower.contains("сб") || lower.contains("вс")) {
+            return lower.contains(":")
+        }
+        return Regex("""\b\d{1,2}:\d{2}\s*[-–]\s*\d{1,2}:\d{2}\b""").containsMatchIn(value)
+    }
+}
+
 object PlaceCategoryMapper {
     fun labelRu(rawClass: String?, rawSubclass: String? = null): String {
         val key = (rawSubclass?.takeIf { it.isNotBlank() } ?: rawClass.orEmpty()).lowercase()
@@ -136,6 +224,29 @@ object PlaceCategoryMapper {
             ?: nameDefault?.trim()?.takeIf { it.isNotEmpty() }
             ?: nameLatin?.trim()?.takeIf { it.isNotEmpty() }
             ?: nameEn?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun iconId(rawClass: String?, rawSubclass: String? = null, isSaved: Boolean = false): String {
+        if (isSaved) return "poi_pin_saved"
+        val key = (rawSubclass?.takeIf { it.isNotBlank() } ?: rawClass.orEmpty()).lowercase()
+        return when (key) {
+            "restaurant", "cafe", "fast_food", "bar", "pub", "bakery", "beer" -> "poi_pin_food"
+            "supermarket", "convenience", "grocery", "mall", "department_store", "shop",
+            "clothing_store", "clothes", "books", "hardware", "electronics", "doityourself",
+            "alcohol_shop", "beverages", "wine", "beauty", "hairdresser", "cosmetics",
+            "jewelry", "craft", "art", "interior_decoration", "furniture", "florist",
+            "gift", "pet", "shoes", "toys", "chemist", "optician", "variety_store" -> "poi_pin_shop"
+            "pharmacy", "hospital", "clinic", "doctors", "dentist", "healthcare" -> "poi_pin_health"
+            "fuel", "charging_station" -> "poi_pin_fuel"
+            "park", "garden", "playground", "forest", "wood", "beach", "viewpoint",
+            "attraction", "monument", "memorial", "museum", "art_gallery", "theatre", "cinema" -> "poi_pin_park"
+            "bus", "bus_stop", "bus_station", "rail", "station", "railway", "halt",
+            "tram_stop", "subway", "parking", "aerodrome", "airport" -> "poi_pin_transport"
+            "bank", "atm" -> "poi_pin_bank"
+            "hotel", "hostel", "motel", "guest_house", "lodging" -> "poi_pin_hotel"
+            "poi", "home", "work" -> "poi_pin_saved"
+            else -> "poi_pin_other"
+        }
     }
 }
 

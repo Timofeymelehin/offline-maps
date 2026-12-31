@@ -4,7 +4,6 @@ import com.offlinemaps.core.model.BoundingBox
 import com.offlinemaps.core.model.GeoPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.net.HttpURLConnection
@@ -15,29 +14,65 @@ import javax.inject.Singleton
 import kotlin.math.min
 
 /**
- * Loads real OpenStreetMap POIs (shops, cafes, restaurants, pharmacies, banks, parks, etc.)
- * via free keyless Overpass mirrors and exposes them as [MapPlace] objects for caching in Room.
+ * Multi-source OpenStreetMap POI loader.
+ *
+ * Primary source: official OSM 0.6 Map API (`api.openstreetmap.org/api/0.6/map.json`),
+ * which reliably serves rich Russian POIs (address, opening hours, phone, website)
+ * for compact city viewports without Overpass 406/504 throttling.
+ * Fallback: lightweight Overpass node queries on public mirrors.
  */
 @Singleton
 class OverpassPoiLoader @Inject constructor() {
 
     suspend fun fetchPoisInBounds(
         bounds: BoundingBox,
-        limit: Int = 120
+        limit: Int = 150
     ): List<MapPlace> = withContext(Dispatchers.IO) {
-        val clamped = clampBounds(bounds)
+        // 1. Primary: Official OSM 0.6 Map API (compact ~950m x 850m window around viewport center).
+        val osmResults = fetchFromOsmMapApi(bounds, limit)
+        if (osmResults.isNotEmpty()) return@withContext osmResults
+
+        // 2. Fallback: Lightweight node-only Overpass query on available mirrors.
+        fetchFromOverpassFallback(bounds, limit)
+    }
+
+    private fun fetchFromOsmMapApi(bounds: BoundingBox, limit: Int): List<MapPlace> {
+        val compact = clampBounds(bounds, MAX_OSM_LAT_SPAN, MAX_OSM_LON_SPAN)
+        val url = "https://api.openstreetmap.org/api/0.6/map.json?" +
+            "bbox=${compact.minLon},${compact.minLat},${compact.maxLon},${compact.maxLat}"
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = 9_000
+                setRequestProperty("User-Agent", "OfflineMapsAndroid/1.0")
+                setRequestProperty("Accept", "application/json")
+            }
+            if (connection.responseCode !in 200..299) return emptyList()
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            parseOsmMapJson(body, limit)
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun fetchFromOverpassFallback(bounds: BoundingBox, limit: Int): List<MapPlace> {
+        val clamped = clampBounds(bounds, MAX_OVERPASS_LAT_SPAN, MAX_OVERPASS_LON_SPAN)
         val bbox = "${clamped.minLat},${clamped.minLon},${clamped.maxLat},${clamped.maxLon}"
-        val query = buildQuery(bbox, limit)
+        val query = buildNodeOnlyQuery(bbox, limit)
         val body = "data=" + URLEncoder.encode(query, "UTF-8")
 
-        for (endpoint in ENDPOINTS) {
+        for (endpoint in OVERPASS_ENDPOINTS) {
             var connection: HttpURLConnection? = null
             try {
                 connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
-                    connectTimeout = 6_000
-                    readTimeout = 12_000
+                    connectTimeout = 3_500
+                    readTimeout = 6_000
                     setRequestProperty("User-Agent", "OfflineMapsAndroid/1.0")
                     setRequestProperty("Accept", "application/json")
                     setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
@@ -46,54 +81,60 @@ class OverpassPoiLoader @Inject constructor() {
                 if (connection.responseCode !in 200..299) continue
                 val responseText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val parsed = parseOverpassJson(responseText)
-                if (parsed.isNotEmpty()) return@withContext parsed
+                if (parsed.isNotEmpty()) return parsed
             } catch (_: Throwable) {
-                // Try next mirror or gracefully return empty when offline.
+                // Continue to next mirror or return empty offline.
             } finally {
                 connection?.disconnect()
             }
         }
-        emptyList()
+        return emptyList()
     }
 
     @Serializable
-    private data class OverpassResponseDto(
-        val elements: List<OverpassElementDto> = emptyList()
+    private data class OsmResponseDto(
+        val elements: List<OsmElementDto> = emptyList()
     )
 
     @Serializable
-    private data class OverpassCenterDto(
+    private data class OsmCenterDto(
         val lat: Double,
         val lon: Double
     )
 
     @Serializable
-    private data class OverpassElementDto(
+    private data class OsmElementDto(
         val type: String = "",
         val id: Long = 0L,
         val lat: Double? = null,
         val lon: Double? = null,
-        val center: OverpassCenterDto? = null,
+        val center: OsmCenterDto? = null,
+        val nodes: List<Long> = emptyList(),
         val tags: Map<String, String> = emptyMap()
     )
 
     companion object {
-        private const val MAX_LAT_SPAN = 0.06
-        private const val MAX_LON_SPAN = 0.09
+        private const val MAX_OSM_LAT_SPAN = 0.0085
+        private const val MAX_OSM_LON_SPAN = 0.013
+        private const val MAX_OVERPASS_LAT_SPAN = 0.03
+        private const val MAX_OVERPASS_LON_SPAN = 0.045
 
-        private val ENDPOINTS = listOf(
-            "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-            "https://overpass.kumi.systems/api/interpreter",
-            "https://overpass.private.coffee/api/interpreter"
+        private val OVERPASS_ENDPOINTS = listOf(
+            "https://overpass.private.coffee/api/interpreter",
+            "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
         )
 
         private val json = Json { ignoreUnknownKeys = true }
 
-        internal fun clampBounds(bounds: BoundingBox): BoundingBox {
+        internal fun clampBounds(
+            bounds: BoundingBox,
+            maxLatSpan: Double = MAX_OSM_LAT_SPAN,
+            maxLonSpan: Double = MAX_OSM_LON_SPAN
+        ): BoundingBox {
             val centerLat = (bounds.minLat + bounds.maxLat) / 2.0
             val centerLon = (bounds.minLon + bounds.maxLon) / 2.0
-            val halfLat = min((bounds.maxLat - bounds.minLat) / 2.0, MAX_LAT_SPAN / 2.0).coerceAtLeast(0.002)
-            val halfLon = min((bounds.maxLon - bounds.minLon) / 2.0, MAX_LON_SPAN / 2.0).coerceAtLeast(0.003)
+            val halfLat = min((bounds.maxLat - bounds.minLat) / 2.0, maxLatSpan / 2.0).coerceAtLeast(0.002)
+            val halfLon = min((bounds.maxLon - bounds.minLon) / 2.0, maxLonSpan / 2.0).coerceAtLeast(0.003)
             return BoundingBox(
                 minLat = centerLat - halfLat,
                 minLon = centerLon - halfLon,
@@ -102,76 +143,163 @@ class OverpassPoiLoader @Inject constructor() {
             )
         }
 
-        internal fun buildQuery(bbox: String, limit: Int): String = buildString {
-            append("[out:json][timeout:10];(")
+        internal fun buildNodeOnlyQuery(bbox: String, limit: Int): String = buildString {
+            append("[out:json][timeout:6];(")
             append("node[\"name\"][\"shop\"]($bbox);")
-            append("node[\"name\"][\"amenity\"~\"cafe|restaurant|fast_food|bar|pub|pharmacy|bank|atm|fuel|hospital|clinic|dentist|post_office|cinema|theatre|parking|charging_station\"]($bbox);")
-            append("node[\"name\"][\"tourism\"~\"hotel|hostel|museum|attraction\"]($bbox);")
-            append("node[\"name\"][\"leisure\"~\"park|garden\"]($bbox);")
-            append("way[\"name\"][\"shop\"]($bbox);")
-            append("way[\"name\"][\"amenity\"~\"cafe|restaurant|fast_food|bar|pub|pharmacy|bank|fuel|hospital|clinic|post_office|cinema|theatre|parking\"]($bbox);")
-            append("way[\"name\"][\"tourism\"~\"hotel|hostel|museum|attraction\"]($bbox);")
-            append("way[\"name\"][\"leisure\"~\"park|garden\"]($bbox);")
-            append(");out center $limit;")
+            append("node[\"name\"][\"amenity\"]($bbox);")
+            append("node[\"name\"][\"tourism\"]($bbox);")
+            append(");out $limit;")
+        }
+
+        /**
+         * Parses official OSM 0.6 `/api/0.6/map.json` response, indexing nodes to compute
+         * centroids for named `way` POIs and prioritizing shops, cafes, pharmacies, and banks.
+         */
+        fun parseOsmMapJson(rawJson: String, limit: Int = 150): List<MapPlace> {
+            val dto = runCatching {
+                json.decodeFromString<OsmResponseDto>(rawJson)
+            }.getOrNull() ?: return emptyList()
+
+            val nodeCoords = HashMap<Long, GeoPoint>(dto.elements.size)
+            for (el in dto.elements) {
+                if (el.type == "node" && el.lat != null && el.lon != null) {
+                    nodeCoords[el.id] = GeoPoint(el.lat, el.lon)
+                }
+            }
+
+            val results = mutableListOf<Pair<Int, MapPlace>>()
+            for (el in dto.elements) {
+                if (el.type != "node" && el.type != "way") continue
+                val tags = el.tags
+                if (tags.isEmpty()) continue
+
+                val hasPoiTag = !tags["shop"].isNullOrBlank() ||
+                    !tags["amenity"].isNullOrBlank() ||
+                    !tags["tourism"].isNullOrBlank() ||
+                    !tags["leisure"].isNullOrBlank() ||
+                    !tags["healthcare"].isNullOrBlank() ||
+                    !tags["craft"].isNullOrBlank() ||
+                    !tags["office"].isNullOrBlank()
+                if (!hasPoiTag) continue
+
+                val point = when (el.type) {
+                    "node" -> if (el.lat != null && el.lon != null) GeoPoint(el.lat, el.lon) else null
+                    else -> computeWayCentroid(el.nodes, nodeCoords)
+                } ?: continue
+
+                val place = elementTagsToMapPlace(el.type, el.id, point, tags) ?: continue
+                results.add(priorityScore(place) to place)
+            }
+
+            return results
+                .sortedBy { it.first }
+                .take(limit)
+                .map { it.second }
         }
 
         fun parseOverpassJson(rawJson: String): List<MapPlace> {
             val dto = runCatching {
-                json.decodeFromString<OverpassResponseDto>(rawJson)
+                json.decodeFromString<OsmResponseDto>(rawJson)
             }.getOrNull() ?: return emptyList()
 
             return dto.elements.mapNotNull { el ->
                 val lat = el.lat ?: el.center?.lat ?: return@mapNotNull null
                 val lon = el.lon ?: el.center?.lon ?: return@mapNotNull null
-                val tags = el.tags
-                val name = PlaceCategoryMapper.pickLocalizedName(
-                    nameRu = tags["name:ru"],
-                    nameDefault = tags["name"],
-                    nameEn = tags["name:en"]
-                ) ?: return@mapNotNull null
-
-                val rawClass = when {
-                    !tags["shop"].isNullOrBlank() -> "shop"
-                    !tags["amenity"].isNullOrBlank() -> tags["amenity"]
-                    !tags["tourism"].isNullOrBlank() -> tags["tourism"]
-                    !tags["leisure"].isNullOrBlank() -> tags["leisure"]
-                    else -> "poi"
-                }
-                val rawSubclass = tags["shop"]?.takeIf { it.isNotBlank() }
-                    ?: tags["amenity"]?.takeIf { it.isNotBlank() }
-                    ?: tags["tourism"]?.takeIf { it.isNotBlank() }
-                    ?: tags["leisure"]?.takeIf { it.isNotBlank() }
-
-                val catKey = (rawSubclass ?: rawClass ?: "poi").lowercase()
-                val subtitle = buildSubtitle(tags)
-
-                MapPlace(
-                    id = "ovp_${el.type}_${el.id}",
-                    name = name,
-                    categoryKey = catKey,
-                    categoryLabelRu = PlaceCategoryMapper.labelRu(rawClass, rawSubclass),
-                    filterGroup = PlaceCategoryMapper.filterGroup(rawClass, rawSubclass, isSaved = false),
-                    point = GeoPoint(lat, lon),
-                    subtitle = subtitle,
-                    isSavedWaypoint = false
-                )
+                elementTagsToMapPlace(el.type, el.id, GeoPoint(lat, lon), el.tags)
             }
         }
 
-        private fun buildSubtitle(tags: Map<String, String>): String? {
-            val parts = mutableListOf<String>()
+        private fun computeWayCentroid(nodeIds: List<Long>, nodeCoords: Map<Long, GeoPoint>): GeoPoint? {
+            if (nodeIds.isEmpty()) return null
+            var sumLat = 0.0
+            var sumLon = 0.0
+            var count = 0
+            for (id in nodeIds) {
+                val pt = nodeCoords[id] ?: continue
+                sumLat += pt.latitude
+                sumLon += pt.longitude
+                count++
+            }
+            if (count == 0) return null
+            return GeoPoint(sumLat / count, sumLon / count)
+        }
+
+        private fun elementTagsToMapPlace(
+            type: String,
+            id: Long,
+            point: GeoPoint,
+            tags: Map<String, String>
+        ): MapPlace? {
+            val name = PlaceCategoryMapper.pickLocalizedName(
+                nameRu = tags["name:ru"],
+                nameDefault = tags["name"],
+                nameEn = tags["name:en"]
+            ) ?: return null
+
+            val rawClass = when {
+                !tags["shop"].isNullOrBlank() -> "shop"
+                !tags["amenity"].isNullOrBlank() -> tags["amenity"]
+                !tags["healthcare"].isNullOrBlank() -> "pharmacy"
+                !tags["tourism"].isNullOrBlank() -> tags["tourism"]
+                !tags["leisure"].isNullOrBlank() -> tags["leisure"]
+                !tags["craft"].isNullOrBlank() -> "craft"
+                !tags["office"].isNullOrBlank() -> "office"
+                else -> "poi"
+            }
+            val rawSubclass = tags["shop"]?.takeIf { it.isNotBlank() }
+                ?: tags["amenity"]?.takeIf { it.isNotBlank() }
+                ?: tags["healthcare"]?.takeIf { it.isNotBlank() }
+                ?: tags["tourism"]?.takeIf { it.isNotBlank() }
+                ?: tags["leisure"]?.takeIf { it.isNotBlank() }
+                ?: tags["craft"]?.takeIf { it.isNotBlank() }
+                ?: tags["office"]?.takeIf { it.isNotBlank() }
+
+            val catKey = (rawSubclass ?: rawClass ?: "poi").lowercase()
+            val details = buildPlaceDetails(tags)
+            val subtitle = PlaceDetailsCodec.encodeToSubtitle(details)
+
+            return MapPlace(
+                id = "ovp_${type}_${id}",
+                name = name,
+                categoryKey = catKey,
+                categoryLabelRu = PlaceCategoryMapper.labelRu(rawClass, rawSubclass),
+                filterGroup = PlaceCategoryMapper.filterGroup(rawClass, rawSubclass, isSaved = false),
+                point = point,
+                subtitle = subtitle,
+                isSavedWaypoint = false
+            )
+        }
+
+        private fun priorityScore(place: MapPlace): Int = when {
+            place.filterGroup == PlaceFilterGroup.FOOD -> 0
+            place.filterGroup == PlaceFilterGroup.SHOP -> 1
+            place.filterGroup == PlaceFilterGroup.HEALTH -> 2
+            place.filterGroup == PlaceFilterGroup.FUEL -> 3
+            place.categoryKey in setOf("bank", "atm") -> 4
+            place.filterGroup == PlaceFilterGroup.PARK -> 5
+            place.filterGroup == PlaceFilterGroup.TRANSPORT -> 6
+            else -> 7
+        }
+
+        private fun buildPlaceDetails(tags: Map<String, String>): PlaceDetails {
             val street = tags["addr:street"]?.trim().orEmpty()
             val house = tags["addr:housenumber"]?.trim().orEmpty()
-            val address = listOf(street, house).filter { it.isNotEmpty() }.joinToString(", ")
-            if (address.isNotEmpty()) parts.add(address)
-
-            val hours = tags["opening_hours"]?.trim()?.takeIf { it.isNotEmpty() }
-            if (hours != null) parts.add(localizeOpeningHours(hours))
-
+            val address = listOf(street, house).filter { it.isNotEmpty() }.joinToString(", ").takeIf { it.isNotEmpty() }
+            val hours = tags["opening_hours"]?.trim()?.takeIf { it.isNotEmpty() }?.let(::localizeOpeningHours)
             val phone = (tags["phone"] ?: tags["contact:phone"])?.trim()?.takeIf { it.isNotEmpty() }
-            if (phone != null) parts.add(phone)
-
-            return parts.takeIf { it.isNotEmpty() }?.joinToString(" • ")
+            val website = (tags["website"] ?: tags["contact:website"])?.trim()?.takeIf { it.isNotEmpty() }
+            val extras = mutableListOf<String>()
+            tags["cuisine"]?.trim()?.takeIf { it.isNotEmpty() }?.let { extras.add("Кухня: ${it.replace('_', ' ')}") }
+            if (tags["payment:credit_cards"] == "yes" || tags["payment:debit_cards"] == "yes") {
+                extras.add("Оплата картой")
+            }
+            return PlaceDetails(
+                address = address,
+                openingHours = hours,
+                phone = phone,
+                website = website,
+                extra = extras.takeIf { it.isNotEmpty() }?.joinToString(", ")
+            )
         }
 
         internal fun localizeOpeningHours(raw: String): String {
@@ -182,6 +310,8 @@ class OverpassPoiLoader @Inject constructor() {
                 .replace("Sa-Su", "Сб–Вс")
                 .replace("Mo-Sa", "Пн–Сб")
                 .replace("Mo-Th", "Пн–Чт")
+                .replace("Fr-Sa", "Пт–Сб")
+                .replace("Tu-Th", "Вт–Чт")
                 .replace("Fr", "Пт")
                 .replace("Sa", "Сб")
                 .replace("Su", "Вс")

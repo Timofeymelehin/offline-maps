@@ -83,8 +83,10 @@ data class MapUiState(
     val trafficTileUrl: String? = null,
     val trafficRefreshToken: Int = 0,
     val selectedPlace: MapPlace? = null,
+    val isEnrichingSelectedPlace: Boolean = false,
     val visibleMapPlaces: List<MapPlace> = emptyList(),
     val mapPois: List<MapPlace> = emptyList(),
+    val selectedPoiFilter: PlaceFilterGroup = PlaceFilterGroup.ALL,
     val isLoadingMapPois: Boolean = false,
     val onlineSearchResults: List<MapPlace> = emptyList(),
     val offlineSearchResults: List<MapPlace> = emptyList(),
@@ -145,6 +147,7 @@ class MapViewModel @Inject constructor(
     private var locationJob: Job? = null
     private var trafficRefreshJob: Job? = null
     private var poiLoadJob: Job? = null
+    private var enrichPlaceJob: Job? = null
     private var lastFetchedPoiCenter: GeoPoint? = null
     private var lastOffRouteRerouteMs: Long = 0L
 
@@ -641,29 +644,86 @@ class MapViewModel @Inject constructor(
         _uiState.update { it.copy(lastGpxMessage = null) }
     }
 
+    fun setSelectedPoiFilter(group: PlaceFilterGroup) {
+        _uiState.update { it.copy(selectedPoiFilter = group) }
+    }
+
     fun selectPlace(place: MapPlace) {
-        _uiState.update { it.copy(selectedPlace = place) }
+        enrichPlaceJob?.cancel()
+        _uiState.update { it.copy(selectedPlace = place, isEnrichingSelectedPlace = false) }
+
+        val needsEnrichment = !place.isSavedWaypoint && (
+            place.subtitle.isNullOrBlank() ||
+                place.name == "Точка на карте" ||
+                place.name.startsWith("Дом ")
+            )
+        if (!needsEnrichment) return
+
+        enrichPlaceJob = viewModelScope.launch {
+            _uiState.update { it.copy(isEnrichingSelectedPlace = true) }
+            try {
+                val enriched = placeSearcher.reverseLookup(place.point) ?: return@launch
+                val merged = if (place.name != "Точка на карте" && !place.name.startsWith("Дом ")) {
+                    place.copy(
+                        subtitle = enriched.subtitle ?: place.subtitle,
+                        categoryLabelRu = if (place.categoryLabelRu == "Место") enriched.categoryLabelRu else place.categoryLabelRu
+                    )
+                } else {
+                    enriched.copy(point = place.point)
+                }
+
+                // Only apply if user hasn't closed or switched to another place.
+                if (_uiState.value.selectedPlace?.id == place.id) {
+                    _uiState.update { it.copy(selectedPlace = merged) }
+                }
+
+                // Cache enriched place permanently for future offline taps.
+                placeIndex.indexPlaces(
+                    listOf(
+                        CachedPlace(
+                            id = merged.id,
+                            name = merged.name,
+                            categoryKey = merged.categoryKey,
+                            categoryLabelRu = merged.categoryLabelRu,
+                            point = merged.point,
+                            subtitle = merged.subtitle
+                        )
+                    )
+                )
+            } finally {
+                _uiState.update { it.copy(isEnrichingSelectedPlace = false) }
+            }
+        }
     }
 
     fun clearSelectedPlace() {
+        enrichPlaceJob?.cancel()
         viewModelScope.launch { routeCache.clearActiveRoute() }
         _uiState.update {
             it.copy(
                 selectedPlace = null,
+                isEnrichingSelectedPlace = false,
                 previewRoute = null,
                 isNavigatingRoute = false
             )
         }
     }
 
-    fun updateVisibleMapPlaces(places: List<MapPlace>) {
-        _uiState.update { it.copy(visibleMapPlaces = places, onlineSearchResults = emptyList()) }
-        // Index visible vector places into Room for future offline search!
+    fun indexRenderedVectorPois(places: List<MapPlace>) {
+        if (places.isEmpty()) return
+        val existing = _uiState.value.mapPois
+        val fresh = places.filter { vec ->
+            existing.none { cached ->
+                cached.name.equals(vec.name, ignoreCase = true) &&
+                    GeoMath.distanceMeters(cached.point, vec.point) < 40.0
+            }
+        }
+        if (fresh.isEmpty()) return
         viewModelScope.launch {
             placeIndex.indexPlaces(
-                places.map {
+                fresh.map {
                     CachedPlace(
-                        id = it.id,
+                        id = if (it.id.startsWith("ovp_") || it.id.startsWith("osm_")) it.id else "vec_${it.id}",
                         name = it.name,
                         categoryKey = it.categoryKey,
                         categoryLabelRu = it.categoryLabelRu,
@@ -675,9 +735,14 @@ class MapViewModel @Inject constructor(
         }
     }
 
+    fun updateVisibleMapPlaces(places: List<MapPlace>) {
+        _uiState.update { it.copy(visibleMapPlaces = places, onlineSearchResults = emptyList()) }
+        indexRenderedVectorPois(places)
+    }
+
     fun onViewportChanged(bounds: BoundingBox, zoom: Double, forceRefresh: Boolean = false) {
         viewModelScope.launch {
-            val cached = placeIndex.getPlacesInBounds(bounds, limit = 250).map { it.toMapPlace() }
+            val cached = placeIndex.getPlacesInBounds(bounds, limit = 300).map { it.toMapPlace() }
             if (cached.isNotEmpty() || _uiState.value.mapPois.isEmpty()) {
                 _uiState.update { it.copy(mapPois = cached) }
             }
@@ -712,7 +777,7 @@ class MapViewModel @Inject constructor(
                         }
                     )
                     lastFetchedPoiCenter = center
-                    val refreshed = placeIndex.getPlacesInBounds(bounds, limit = 250).map { it.toMapPlace() }
+                    val refreshed = placeIndex.getPlacesInBounds(bounds, limit = 300).map { it.toMapPlace() }
                     _uiState.update { it.copy(mapPois = refreshed) }
                 } else if (forceRefresh) {
                     _uiState.update {
@@ -907,6 +972,7 @@ class MapViewModel @Inject constructor(
         locationJob?.cancel()
         trafficRefreshJob?.cancel()
         poiLoadJob?.cancel()
+        enrichPlaceJob?.cancel()
         voiceNavigator.release()
         sensorManager.unregisterListener(this)
         super.onCleared()
@@ -916,7 +982,7 @@ class MapViewModel @Inject constructor(
         private const val TRAFFIC_REFRESH_INTERVAL_MS = 120_000L
         private const val REROUTE_COOLDOWN_MS = 25_000L
         private const val MIN_POI_FETCH_ZOOM = 13.0
-        private const val POI_REFETCH_DISTANCE_METERS = 350.0
-        private const val POI_FETCH_DEBOUNCE_MS = 650L
+        private const val POI_REFETCH_DISTANCE_METERS = 280.0
+        private const val POI_FETCH_DEBOUNCE_MS = 450L
     }
 }
