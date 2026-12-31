@@ -25,7 +25,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.BatterySaver
@@ -46,6 +50,7 @@ import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsNotFixed
 import androidx.compose.material.icons.filled.GpsOff
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LightMode
@@ -114,12 +119,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -237,7 +250,6 @@ fun OfflineMapScreen(
     var didInitialCenter by remember { mutableStateOf(false) }
     var showDownloadAreaDialog by remember { mutableStateOf(false) }
     var showTrafficSettingsDialog by remember { mutableStateOf(false) }
-    var showPlacesSheet by remember { mutableStateOf(false) }
     var showExtraTools by remember { mutableStateOf(false) }
     var pendingBounds by remember { mutableStateOf<BoundingBox?>(null) }
 
@@ -256,6 +268,27 @@ fun OfflineMapScreen(
     var mapInstance by remember { mutableStateOf<MapLibreMap?>(null) }
     val mapView = remember {
         MapView(context).apply { onCreate(null) }
+    }
+
+    val openSearchOverlayAction = {
+        val map = mapInstance
+        val refPoint = latestState.currentLocation?.point
+            ?: mapCenterPoint(map)
+            ?: GeoPoint(56.3269, 44.0059)
+        val features = if (map != null) {
+            val rect = RectF(0f, 0f, mapView.width.toFloat(), mapView.height.toFloat())
+            runCatching { map.queryRenderedFeatures(rect) }.getOrDefault(emptyList())
+        } else emptyList()
+        val places = PlaceExtractor.collectNamedPlaces(
+            features = features,
+            savedWaypoints = latestState.waypoints,
+            referenceCenter = refPoint
+        )
+        viewModel.updateVisibleMapPlaces(places)
+        visibleBoundingBox(map)?.let { bounds ->
+            viewModel.onViewportChanged(bounds, map?.cameraPosition?.zoom ?: currentZoom)
+        }
+        viewModel.openSearchOverlay()
     }
 
     // Recenter & zoom directly whenever the user taps MyLocation, navigates (3D Heading-Up), or on first fix.
@@ -446,7 +479,7 @@ fun OfflineMapScreen(
             }
         )
 
-        // Top HUD: GNSS status, Yandex/Google-style Search bar + Category chips, Traffic bar
+        // Top HUD: Google/Yandex-style Address & Place Search Bar -> Category Pills -> Compact GNSS status
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -454,77 +487,69 @@ fun OfflineMapScreen(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            GnssStatusBanner(
-                status = state.gnssStatus,
-                isStale = state.currentLocation?.isStale == true,
-                accuracyMeters = state.currentLocation?.accuracyMeters,
-                wearSyncState = state.wearSyncState,
-                regionName = state.activeRegion?.name ?: "OpenFreeMap (онлайн / кэш)"
-            )
-
-            // Search bar (opens PlacesBrowserSheet)
+            // Main floating search bar
+            val displayQuery = state.selectedPlace?.name ?: state.searchQuery
+            val hasActiveQuery = displayQuery.isNotBlank()
             Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-                tonalElevation = 6.dp,
-                shadowElevation = 6.dp,
+                shape = RoundedCornerShape(28.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+                tonalElevation = 8.dp,
+                shadowElevation = 8.dp,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable {
-                        val map = mapInstance
-                        val refPoint = latestState.currentLocation?.point
-                            ?: mapCenterPoint(map)
-                            ?: GeoPoint(56.3269, 44.0059)
-                        val features = if (map != null) {
-                            val rect = RectF(0f, 0f, mapView.width.toFloat(), mapView.height.toFloat())
-                            runCatching { map.queryRenderedFeatures(rect) }.getOrDefault(emptyList())
-                        } else emptyList()
-                        val places = PlaceExtractor.collectNamedPlaces(
-                            features = features,
-                            savedWaypoints = latestState.waypoints,
-                            referenceCenter = refPoint
-                        )
-                        viewModel.updateVisibleMapPlaces(places)
-                        visibleBoundingBox(map)?.let { bounds ->
-                            viewModel.onViewportChanged(bounds, map?.cameraPosition?.zoom ?: currentZoom)
-                        }
-                        showPlacesSheet = true
-                    }
+                    .height(50.dp)
+                    .clickable(onClick = openSearchOverlayAction)
             ) {
                 Row(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                        .fillMaxSize()
+                        .padding(start = 16.dp, end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(
                         Icons.Default.Search,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
+                        tint = if (hasActiveQuery) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
                     )
                     Text(
-                        text = "Поиск мест, кафе, магазинов…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = if (hasActiveQuery) displayQuery else "Поиск адреса или места",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (hasActiveQuery) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    if (state.isLoadingMapPois) {
+                    if (hasActiveQuery) {
+                        IconButton(
+                            onClick = viewModel::clearSearchAndSelection,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Очистить поиск",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    } else if (state.isLoadingMapPois) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .size(18.dp),
                             strokeWidth = 2.dp
                         )
                     } else if (state.mapPois.isNotEmpty()) {
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.padding(end = 6.dp)
                         ) {
                             Text(
                                 text = "${state.mapPois.size}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
                     }
@@ -571,6 +596,14 @@ fun OfflineMapScreen(
                     }
                 }
             }
+
+            GnssStatusBanner(
+                status = state.gnssStatus,
+                isStale = state.currentLocation?.isStale == true,
+                accuracyMeters = state.currentLocation?.accuracyMeters,
+                wearSyncState = state.wearSyncState,
+                regionName = state.activeRegion?.name ?: "OpenFreeMap (онлайн / кэш)"
+            )
 
             if (state.isNavigatingRoute && state.previewRoute?.steps?.isNotEmpty() == true) {
                 val nextStep = state.previewRoute!!.steps.first()
@@ -739,28 +772,7 @@ fun OfflineMapScreen(
                     )
                 }
             )
-            FilledTonalIconButton(
-                onClick = {
-                    val map = mapInstance
-                    val refPoint = latestState.currentLocation?.point
-                        ?: mapCenterPoint(map)
-                        ?: GeoPoint(56.3269, 44.0059)
-                    val features = if (map != null) {
-                        val rect = RectF(0f, 0f, mapView.width.toFloat(), mapView.height.toFloat())
-                        runCatching { map.queryRenderedFeatures(rect) }.getOrDefault(emptyList())
-                    } else emptyList()
-                    val places = PlaceExtractor.collectNamedPlaces(
-                        features = features,
-                        savedWaypoints = latestState.waypoints,
-                        referenceCenter = refPoint
-                    )
-                    viewModel.updateVisibleMapPlaces(places)
-                    visibleBoundingBox(map)?.let { bounds ->
-                        viewModel.onViewportChanged(bounds, map?.cameraPosition?.zoom ?: currentZoom)
-                    }
-                    showPlacesSheet = true
-                }
-            ) {
+            FilledTonalIconButton(onClick = openSearchOverlayAction) {
                 Icon(Icons.Default.Place, contentDescription = "Места")
             }
             FilledTonalIconButton(
@@ -972,12 +984,12 @@ fun OfflineMapScreen(
         )
     }
 
-    if (showPlacesSheet) {
-        val visibleBounds = mapInstance?.projection?.visibleRegion?.latLngBounds?.let { b ->
-            BoundingBox(b.latitudeSouth, b.longitudeWest, b.latitudeNorth, b.longitudeEast)
-        }
-        PlacesBrowserSheet(
-            places = state.visibleMapPlaces,
+    if (state.isSearchOverlayOpen) {
+        val visibleBounds = visibleBoundingBox(mapInstance)
+        val refPoint = state.currentLocation?.point ?: mapCenterPoint(mapInstance) ?: GeoPoint(56.3269, 44.0059)
+        FullScreenSearchOverlay(
+            query = state.searchQuery,
+            visiblePlaces = state.visibleMapPlaces,
             mapPois = state.mapPois,
             offlineResults = state.offlineSearchResults,
             onlineResults = state.onlineSearchResults,
@@ -987,7 +999,9 @@ fun OfflineMapScreen(
             hasParking = state.parkingSlot != null,
             isSearchingOnline = state.isSearchingOnline,
             isLoadingMapPois = state.isLoadingMapPois,
-            referencePoint = state.currentLocation?.point ?: mapCenterPoint(mapInstance) ?: GeoPoint(56.3269, 44.0059),
+            referencePoint = refPoint,
+            onQueryChange = { q -> viewModel.onSearchQueryChanged(q, refPoint, visibleBounds) },
+            onSubmit = { q -> viewModel.submitSearch(q, refPoint, visibleBounds) },
             onRefreshMapPois = {
                 val map = mapInstance
                 visibleBoundingBox(map)?.let { bounds ->
@@ -999,27 +1013,33 @@ fun OfflineMapScreen(
                 }
             },
             onSlotTap = { slot ->
-                showPlacesSheet = false
+                viewModel.closeSearchOverlay()
                 viewModel.navigateToSlot(slot)
             },
-            onSaveParking = {
-                viewModel.saveSlotAtCurrentOrSelected(SavedPlaceSlot.PARKING)
+            onSaveParking = { viewModel.saveSlotAtCurrentOrSelected(SavedPlaceSlot.PARKING) },
+            onSaveHome = { viewModel.saveSlotAtCurrentOrSelected(SavedPlaceSlot.HOME) },
+            onSaveWork = { viewModel.saveSlotAtCurrentOrSelected(SavedPlaceSlot.WORK) },
+            onCategoryTap = { group ->
+                viewModel.setSelectedPoiFilter(group)
+                viewModel.closeSearchOverlay()
             },
-            onSaveHome = {
-                viewModel.saveSlotAtCurrentOrSelected(SavedPlaceSlot.HOME)
-            },
-            onSaveWork = {
-                viewModel.saveSlotAtCurrentOrSelected(SavedPlaceSlot.WORK)
-            },
-            onSearchOnline = { query -> viewModel.searchPlacesHybrid(query, visibleBounds) },
-            onDismiss = { showPlacesSheet = false },
+            onDismiss = viewModel::closeSearchOverlay,
             onSelectPlace = { place ->
-                showPlacesSheet = false
+                if (state.searchQuery.trim().length >= 2) {
+                    viewModel.recordSelectedSearchTerm(state.searchQuery)
+                } else {
+                    viewModel.recordSelectedSearchTerm(place.name)
+                }
+                viewModel.closeSearchOverlay()
                 viewModel.selectPlace(place)
+                val targetZoom = when (place.categoryKey) {
+                    "city", "town", "village", "suburb", "administrative" -> 13.5
+                    else -> maxOf(currentZoom, 16.5)
+                }
                 mapInstance?.animateCamera(
                     CameraUpdateFactory.newLatLngZoom(
                         LatLng(place.point.latitude, place.point.longitude),
-                        CameraZoomHelper.targetZoomForRecenter(currentZoom)
+                        targetZoom
                     ),
                     550
                 )
@@ -1384,10 +1404,10 @@ private fun PlaceInfoRow(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PlacesBrowserSheet(
-    places: List<MapPlace>,
+private fun FullScreenSearchOverlay(
+    query: String,
+    visiblePlaces: List<MapPlace>,
     mapPois: List<MapPlace>,
     offlineResults: List<MapPlace>,
     onlineResults: List<MapPlace>,
@@ -1398,63 +1418,159 @@ private fun PlacesBrowserSheet(
     isSearchingOnline: Boolean,
     isLoadingMapPois: Boolean,
     referencePoint: GeoPoint,
+    onQueryChange: (String) -> Unit,
+    onSubmit: (String) -> Unit,
     onRefreshMapPois: () -> Unit,
     onSlotTap: (SavedPlaceSlot) -> Unit,
     onSaveParking: () -> Unit,
     onSaveHome: () -> Unit,
     onSaveWork: () -> Unit,
-    onSearchOnline: (String) -> Unit,
+    onCategoryTap: (PlaceFilterGroup) -> Unit,
     onDismiss: () -> Unit,
     onSelectPlace: (MapPlace) -> Unit
 ) {
-    var query by remember { mutableStateOf("") }
-    var selectedGroup by remember { mutableStateOf(PlaceFilterGroup.ALL) }
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val trimmedQuery = query.trim()
 
-    val combined = remember(places, mapPois, offlineResults, onlineResults) {
-        val map = LinkedHashMap<String, MapPlace>()
-        (offlineResults + mapPois + places + onlineResults).forEach { p ->
-            map.putIfAbsent("${p.name.lowercase()}|${p.categoryKey}", p)
-        }
-        map.values.toList()
-    }
-    val filtered = remember(combined, query, selectedGroup, referencePoint) {
-        PlaceExtractor.filterAndSort(combined, selectedGroup, query, referencePoint)
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.82f)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Места и поиск (${filtered.size})", style = MaterialTheme.typography.titleLarge)
-                FilterChip(
-                    selected = isLoadingMapPois,
-                    onClick = onRefreshMapPois,
-                    enabled = !isLoadingMapPois,
-                    label = {
-                        Text(
-                            text = if (isLoadingMapPois) "Загрузка…" else "Обновить",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    },
-                    leadingIcon = { Icon(Icons.Default.Refresh, null, Modifier.size(16.dp)) }
+    // Build suggestion rows WITHOUT filtering online address results by place.name!
+    val suggestions = remember(trimmedQuery, visiblePlaces, mapPois, offlineResults, onlineResults, referencePoint) {
+        if (trimmedQuery.length >= 2) {
+            val seen = mutableListOf<Pair<MapPlace, Boolean>>() // pair(place, isOfflineOnly)
+            fun addIfUnique(place: MapPlace, isOfflineOnly: Boolean) {
+                val dup = seen.any { (existing, _) ->
+                    existing.name.equals(place.name, ignoreCase = true) &&
+                        GeoMath.distanceMeters(existing.point, place.point) < 35.0
+                }
+                if (!dup) seen.add(place to isOfflineOnly)
+            }
+            // 1. Live online address & place suggestions (Photon / Nominatim) — NEVER dropped!
+            onlineResults.forEach { addIfUnique(it, false) }
+            // 2. Offline Room matches (by name, category, AND street/house subtitle)
+            offlineResults.forEach { addIfUnique(it, true) }
+            // 3. Matching places already loaded on map
+            val localPool = PlaceExtractor.filterAndSort(mapPois + visiblePlaces, PlaceFilterGroup.ALL, trimmedQuery, referencePoint)
+            localPool.forEach { addIfUnique(it, true) }
+            seen
+        } else {
+            val seen = LinkedHashMap<String, MapPlace>()
+            (mapPois + visiblePlaces).forEach { p ->
+                seen.putIfAbsent("${p.name.lowercase()}|${p.categoryKey}", p)
+            }
+            seen.values
+                .sortedWith(
+                    compareByDescending<MapPlace> { it.isSavedWaypoint }
+                        .thenBy { GeoMath.distanceMeters(referencePoint, it.point) }
                 )
+                .map { it to false }
+        }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.surface
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top auto-focused search input bar
+            Surface(
+                tonalElevation = 4.dp,
+                shadowElevation = 4.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    IconButton(onClick = {
+                        keyboardController?.hide()
+                        onDismiss()
+                    }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад")
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                if (query.isEmpty()) {
+                                    Text(
+                                        text = "Адрес, улица, дом или место…",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                BasicTextField(
+                                    value = query,
+                                    onValueChange = onQueryChange,
+                                    singleLine = true,
+                                    textStyle = TextStyle(
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontSize = MaterialTheme.typography.bodyLarge.fontSize
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = {
+                                            keyboardController?.hide()
+                                            onSubmit(query)
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(focusRequester)
+                                )
+                            }
+                            if (isSearchingOnline) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else if (query.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { onQueryChange("") },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "Очистить", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                    if (trimmedQuery.length >= 2) {
+                        TextButton(onClick = {
+                            keyboardController?.hide()
+                            onSubmit(query)
+                        }) {
+                            Text("Найти")
+                        }
+                    }
+                }
             }
 
-            // Quick slots: Home, Work, Parking (save if empty, navigate if saved)
+            // Quick slots: Home, Work, Parking
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 FilterChip(
                     selected = hasHome,
@@ -1476,99 +1592,175 @@ private fun PlacesBrowserSheet(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(0.dp)
             ) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                    placeholder = { Text("Магазин, кафе, адрес…") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                FilledTonalButton(
-                    onClick = { onSearchOnline(query) },
-                    enabled = query.trim().length >= 2 && !isSearchingOnline
-                ) {
-                    Text(if (isSearchingOnline) "…" else "Найти")
-                }
-            }
-
-            if (query.isEmpty() && searchHistory.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    searchHistory.take(6).forEach { entry ->
-                        FilterChip(
-                            selected = false,
-                            onClick = {
-                                query = entry.query
-                                onSearchOnline(entry.query)
-                            },
-                            label = { Text(entry.query, style = MaterialTheme.typography.labelSmall) }
-                        )
-                    }
-                }
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                PlaceFilterGroup.entries.forEach { group ->
-                    FilterChip(
-                        selected = selectedGroup == group,
-                        onClick = { selectedGroup = group },
-                        label = { Text(group.labelRu, style = MaterialTheme.typography.labelSmall) }
-                    )
-                }
-            }
-            if (filtered.isEmpty()) {
-                Text(
-                    text = "Приблизьте карту до улиц или введите запрос и нажмите «Найти» (онлайн-поиск OpenStreetMap).",
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(vertical = 12.dp)
-                )
-            } else {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(filtered, key = { it.id }) { place ->
-                        val dist = GeoMath.distanceMeters(referencePoint, place.point)
-                        Card(
+                if (trimmedQuery.length < 2) {
+                    // Quick categories
+                    item {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onSelectPlace(place) }
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 14.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(place.name, style = MaterialTheme.typography.titleSmall)
-                                    Text(
-                                        text = place.subtitle ?: place.categoryLabelRu,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1
-                                    )
-                                }
-                                Text(
-                                    text = formatDistance(dist),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary
+                            PlaceFilterGroup.entries.filter { it != PlaceFilterGroup.ALL }.forEach { group ->
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { onCategoryTap(group) },
+                                    label = { Text(group.labelRu, style = MaterialTheme.typography.labelSmall) },
+                                    leadingIcon = {
+                                        Icon(
+                                            categoryIcon(group),
+                                            contentDescription = null,
+                                            tint = Color(placeBadgeColorHex(group)),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
                                 )
                             }
                         }
                     }
+
+                    // Search history
+                    if (searchHistory.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "Недавние запросы",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
+                        items(searchHistory.take(6), key = { "hist_${it.query}" }) { entry ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onQueryChange(entry.query)
+                                        onSubmit(entry.query)
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.History,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = entry.query,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            HorizontalDivider(modifier = Modifier.padding(start = 50.dp))
+                        }
+                    }
+
+                    // Nearby header
+                    item {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Места рядом (${suggestions.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            TextButton(
+                                onClick = onRefreshMapPois,
+                                enabled = !isLoadingMapPois
+                            ) {
+                                Icon(Icons.Default.Refresh, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isLoadingMapPois) "Загрузка…" else "Обновить")
+                            }
+                        }
+                    }
+                }
+
+                if (suggestions.isEmpty() && !isSearchingOnline) {
+                    item {
+                        Text(
+                            text = if (trimmedQuery.length >= 2) {
+                                "По запросу «$trimmedQuery» ничего не найдено. Проверьте название улицы/города или подключение к сети."
+                            } else {
+                                "Введите адрес (например, «Большая Покровская 20») или название места («Пятёрочка», «Аптека»)."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp)
+                        )
+                    }
+                }
+
+                items(suggestions, key = { (place, off) -> "${place.id}_${if (off) "off" else "on"}" }) { (place, isOfflineOnly) ->
+                    val dist = GeoMath.distanceMeters(referencePoint, place.point)
+                    val details = PlaceDetailsCodec.decodeFromSubtitle(place.subtitle)
+                    val isAddress = place.categoryLabelRu == "Адрес" || place.categoryKey in setOf("building", "street")
+                    val badgeColor = if (isAddress) Color(0xFF546E7A) else Color(placeBadgeColorHex(place.filterGroup))
+                    val subLine = buildList {
+                        if (trimmedQuery.length >= 2 && isOfflineOnly) add("Офлайн")
+                        details.address?.let { add(it) }
+                        if (details.address == null) add(place.categoryLabelRu)
+                    }.joinToString(" • ")
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                keyboardController?.hide()
+                                onSelectPlace(place)
+                            }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = badgeColor.copy(alpha = 0.14f),
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (isAddress) Icons.Default.LocationOn else categoryIcon(place.filterGroup),
+                                    contentDescription = null,
+                                    tint = badgeColor,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = place.name,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = subLine,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = formatDistance(dist),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    HorizontalDivider(modifier = Modifier.padding(start = 66.dp))
                 }
             }
         }

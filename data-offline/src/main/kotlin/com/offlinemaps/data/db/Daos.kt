@@ -120,6 +120,7 @@ interface CachedPlaceDao {
     @Query(
         "SELECT * FROM cached_places WHERE nameLower LIKE '%' || :q || '%' " +
             "OR LOWER(categoryLabelRu) LIKE '%' || :q || '%' " +
+            "OR LOWER(COALESCE(subtitle, '')) LIKE '%' || :q || '%' " +
             "ORDER BY CASE WHEN slot IS NOT NULL THEN 0 ELSE 1 END, updatedAtMs DESC LIMIT :limit"
     )
     suspend fun search(q: String, limit: Int): List<CachedPlaceEntity>

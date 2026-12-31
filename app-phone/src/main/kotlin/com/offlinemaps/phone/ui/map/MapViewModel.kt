@@ -88,6 +88,8 @@ data class MapUiState(
     val mapPois: List<MapPlace> = emptyList(),
     val selectedPoiFilter: PlaceFilterGroup = PlaceFilterGroup.ALL,
     val isLoadingMapPois: Boolean = false,
+    val searchQuery: String = "",
+    val isSearchOverlayOpen: Boolean = false,
     val onlineSearchResults: List<MapPlace> = emptyList(),
     val offlineSearchResults: List<MapPlace> = emptyList(),
     val searchHistory: List<SearchHistoryEntry> = emptyList(),
@@ -148,6 +150,7 @@ class MapViewModel @Inject constructor(
     private var trafficRefreshJob: Job? = null
     private var poiLoadJob: Job? = null
     private var enrichPlaceJob: Job? = null
+    private var searchJob: Job? = null
     private var lastFetchedPoiCenter: GeoPoint? = null
     private var lastOffRouteRerouteMs: Long = 0L
 
@@ -801,39 +804,115 @@ class MapViewModel @Inject constructor(
         isSavedWaypoint = slot != null
     )
 
-    fun searchPlacesHybrid(query: String, bounds: BoundingBox?) {
-        val clean = query.trim()
-        if (clean.length < 2) {
-            _uiState.update { it.copy(onlineSearchResults = emptyList(), offlineSearchResults = emptyList(), isSearchingOnline = false) }
-            return
+    fun openSearchOverlay(initialQuery: String = _uiState.value.searchQuery) {
+        _uiState.update { it.copy(isSearchOverlayOpen = true, searchQuery = initialQuery) }
+    }
+
+    fun closeSearchOverlay() {
+        _uiState.update { it.copy(isSearchOverlayOpen = false) }
+    }
+
+    fun clearSearchAndSelection() {
+        searchJob?.cancel()
+        _uiState.update {
+            it.copy(
+                searchQuery = "",
+                onlineSearchResults = emptyList(),
+                offlineSearchResults = emptyList(),
+                isSearchingOnline = false
+            )
         }
-        viewModelScope.launch {
-            placeIndex.recordSearchQuery(clean)
-            val offlineHits = placeIndex.searchOffline(clean).map { it.toMapPlace() }
-            _uiState.update { it.copy(offlineSearchResults = offlineHits, isSearchingOnline = true) }
-            val onlineHits = placeSearcher.search(clean, bounds)
-            if (onlineHits.isNotEmpty()) {
-                placeIndex.indexPlaces(
-                    onlineHits.map {
-                        CachedPlace(
-                            id = it.id,
-                            name = it.name,
-                            categoryKey = it.categoryKey,
-                            categoryLabelRu = it.categoryLabelRu,
-                            point = it.point,
-                            subtitle = it.subtitle
-                        )
-                    }
-                )
-            }
+        clearSelectedPlace()
+    }
+
+    fun recordSelectedSearchTerm(query: String) {
+        val clean = query.trim()
+        if (clean.length < 2) return
+        viewModelScope.launch { placeIndex.recordSearchQuery(clean) }
+    }
+
+    fun onSearchQueryChanged(query: String, biasPoint: GeoPoint?, bounds: BoundingBox?) {
+        _uiState.update { it.copy(searchQuery = query) }
+        val clean = query.trim()
+        searchJob?.cancel()
+        if (clean.length < 2) {
             _uiState.update {
                 it.copy(
-                    onlineSearchResults = onlineHits,
-                    isSearchingOnline = false,
-                    lastGpxMessage = if (offlineHits.isEmpty() && onlineHits.isEmpty()) "Ничего не найдено" else null
+                    onlineSearchResults = emptyList(),
+                    offlineSearchResults = emptyList(),
+                    isSearchingOnline = false
                 )
             }
+            return
         }
+        searchJob = viewModelScope.launch {
+            val offlineHits = placeIndex.searchOffline(clean, limit = 25).map { it.toMapPlace() }
+            _uiState.update { it.copy(offlineSearchResults = offlineHits) }
+
+            delay(SEARCH_DEBOUNCE_MS)
+            _uiState.update { it.copy(isSearchingOnline = true) }
+            try {
+                val onlineHits = placeSearcher.autocomplete(clean, biasPoint, bounds, limit = 10)
+                if (onlineHits.isNotEmpty()) {
+                    indexOnlinePlaces(onlineHits)
+                }
+                _uiState.update { it.copy(onlineSearchResults = onlineHits) }
+            } finally {
+                _uiState.update { it.copy(isSearchingOnline = false) }
+            }
+        }
+    }
+
+    fun submitSearch(query: String, biasPoint: GeoPoint?, bounds: BoundingBox?) {
+        val clean = query.trim()
+        _uiState.update { it.copy(searchQuery = query) }
+        searchJob?.cancel()
+        if (clean.length < 2) return
+
+        searchJob = viewModelScope.launch {
+            placeIndex.recordSearchQuery(clean)
+            val offlineHits = placeIndex.searchOffline(clean, limit = 25).map { it.toMapPlace() }
+            _uiState.update { it.copy(offlineSearchResults = offlineHits, isSearchingOnline = true) }
+            try {
+                val autoHits = placeSearcher.autocomplete(clean, biasPoint, bounds, limit = 12)
+                val finalOnline = if (autoHits.size < 3) {
+                    val extra = placeSearcher.search(clean, bounds, limit = 12)
+                    (autoHits + extra).distinctBy { "${it.name.lowercase()}_${(it.point.latitude * 1000).toInt()}_${(it.point.longitude * 1000).toInt()}" }
+                } else {
+                    autoHits
+                }
+                if (finalOnline.isNotEmpty()) {
+                    indexOnlinePlaces(finalOnline)
+                }
+                _uiState.update {
+                    it.copy(
+                        onlineSearchResults = finalOnline,
+                        lastGpxMessage = if (offlineHits.isEmpty() && finalOnline.isEmpty()) "Ничего не найдено" else null
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isSearchingOnline = false) }
+            }
+        }
+    }
+
+    fun searchPlacesHybrid(query: String, bounds: BoundingBox?) {
+        submitSearch(query, _uiState.value.currentLocation?.point, bounds)
+    }
+
+    private suspend fun indexOnlinePlaces(places: List<MapPlace>) {
+        placeIndex.indexPlaces(
+            places.map {
+                CachedPlace(
+                    id = it.id,
+                    name = it.name,
+                    categoryKey = it.categoryKey,
+                    categoryLabelRu = it.categoryLabelRu,
+                    point = it.point,
+                    subtitle = it.subtitle
+                )
+            }
+        )
     }
 
     fun saveSelectedPlace() {
@@ -973,6 +1052,7 @@ class MapViewModel @Inject constructor(
         trafficRefreshJob?.cancel()
         poiLoadJob?.cancel()
         enrichPlaceJob?.cancel()
+        searchJob?.cancel()
         voiceNavigator.release()
         sensorManager.unregisterListener(this)
         super.onCleared()
@@ -984,5 +1064,6 @@ class MapViewModel @Inject constructor(
         private const val MIN_POI_FETCH_ZOOM = 13.0
         private const val POI_REFETCH_DISTANCE_METERS = 280.0
         private const val POI_FETCH_DEBOUNCE_MS = 450L
+        private const val SEARCH_DEBOUNCE_MS = 300L
     }
 }

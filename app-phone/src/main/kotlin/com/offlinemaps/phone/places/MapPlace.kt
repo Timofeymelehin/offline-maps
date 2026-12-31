@@ -319,19 +319,20 @@ object PlaceExtractor {
         query: String,
         referencePoint: GeoPoint
     ): List<MapPlace> {
-        val q = query.trim()
+        val tokens = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
         return places.filter { place ->
             val matchesGroup = when (group) {
                 PlaceFilterGroup.ALL -> true
                 PlaceFilterGroup.SAVED -> place.isSavedWaypoint
                 else -> place.filterGroup == group
             }
-            val matchesQuery = q.isEmpty() ||
-                place.name.contains(q, ignoreCase = true) ||
-                place.categoryLabelRu.contains(q, ignoreCase = true)
+            val matchesQuery = tokens.isEmpty() || run {
+                val haystack = "${place.name} ${place.subtitle.orEmpty()} ${place.categoryLabelRu}".lowercase()
+                tokens.all { haystack.contains(it) }
+            }
             matchesGroup && matchesQuery
         }.sortedWith(
-            compareByDescending<MapPlace> { it.isSavedWaypoint && group == PlaceFilterGroup.ALL && q.isEmpty() }
+            compareByDescending<MapPlace> { it.isSavedWaypoint && group == PlaceFilterGroup.ALL && tokens.isEmpty() }
                 .thenBy { GeoMath.distanceMeters(referencePoint, it.point) }
         )
     }

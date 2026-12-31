@@ -333,4 +333,122 @@ class PlacesAndOverpassTest {
         assertEquals("Круглосуточно", legacy.openingHours)
         assertEquals("+7 831 555-01-01", legacy.phone)
     }
+
+    @Test
+    fun photonParserHandlesAddressWithoutNameAndShopWithName() {
+        val samplePhoton = """
+            {
+              "type": "FeatureCollection",
+              "features": [
+                {
+                  "type": "Feature",
+                  "geometry": { "type": "Point", "coordinates": [44.0005, 56.3215] },
+                  "properties": {
+                    "osm_type": "W",
+                    "osm_id": 5001,
+                    "osm_key": "building",
+                    "osm_value": "yes",
+                    "street": "Большая Покровская улица",
+                    "housenumber": "20",
+                    "city": "Нижний Новгород"
+                  }
+                },
+                {
+                  "type": "Feature",
+                  "geometry": { "type": "Point", "coordinates": [44.0102, 56.3108] },
+                  "properties": {
+                    "osm_type": "N",
+                    "osm_id": 5002,
+                    "osm_key": "shop",
+                    "osm_value": "supermarket",
+                    "name": "Пятёрочка",
+                    "street": "Полтавская улица",
+                    "housenumber": "35 к2",
+                    "city": "Нижний Новгород"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val results = NominatimPlaceSearcher.parsePhotonJson(samplePhoton)
+        assertEquals(2, results.size)
+
+        val address = results[0]
+        assertEquals("Большая Покровская улица, 20", address.name)
+        assertEquals("Адрес", address.categoryLabelRu)
+        assertEquals(56.3215, address.point.latitude, 0.0001)
+        assertEquals(44.0005, address.point.longitude, 0.0001)
+        assertEquals("Нижний Новгород", PlaceDetailsCodec.decodeFromSubtitle(address.subtitle).address)
+
+        val shop = results[1]
+        assertEquals("Пятёрочка", shop.name)
+        assertEquals(PlaceFilterGroup.SHOP, shop.filterGroup)
+        assertEquals(
+            "Полтавская улица, 35 к2, Нижний Новгород",
+            PlaceDetailsCodec.decodeFromSubtitle(shop.subtitle).address
+        )
+    }
+
+    @Test
+    fun nominatimSearchParserBuildsStreetAndHouseWhenNameIsEmpty() {
+        val sampleNominatim = """
+            [
+              {
+                "place_id": 111,
+                "osm_type": "way",
+                "osm_id": 222,
+                "lat": "56.3215",
+                "lon": "44.0005",
+                "category": "historic",
+                "type": "building",
+                "name": "",
+                "display_name": "20, Большая Покровская улица, Нижний Новгород, Россия",
+                "address": {
+                  "road": "Большая Покровская улица",
+                  "house_number": "20",
+                  "city": "Нижний Новгород"
+                },
+                "extratags": {},
+                "namedetails": {}
+              }
+            ]
+        """.trimIndent()
+
+        val results = NominatimPlaceSearcher.parseNominatimJson(sampleNominatim)
+        assertEquals(1, results.size)
+        assertEquals("Большая Покровская улица, 20", results[0].name)
+        assertEquals("Адрес", results[0].categoryLabelRu)
+    }
+
+    @Test
+    fun filterAndSortMatchesMultiTokenAddressInsideSubtitle() {
+        val cafe = MapPlace(
+            id = "c1",
+            name = "Бенье",
+            categoryKey = "bakery",
+            categoryLabelRu = "Пекарня",
+            filterGroup = PlaceFilterGroup.FOOD,
+            point = GeoPoint(56.3215, 44.0005),
+            subtitle = "Адрес: Большая Покровская улица, 20, Нижний Новгород"
+        )
+        val other = MapPlace(
+            id = "c2",
+            name = "Кофе",
+            categoryKey = "cafe",
+            categoryLabelRu = "Кафе",
+            filterGroup = PlaceFilterGroup.FOOD,
+            point = GeoPoint(56.3100, 44.0100),
+            subtitle = "Адрес: ул. Минина, 5"
+        )
+
+        val matched = PlaceExtractor.filterAndSort(
+            places = listOf(cafe, other),
+            group = PlaceFilterGroup.ALL,
+            query = "покровская 20",
+            referencePoint = GeoPoint(56.3210, 44.0000)
+        )
+        assertEquals(1, matched.size)
+        assertEquals("Бенье", matched[0].name)
+    }
 }
